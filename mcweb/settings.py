@@ -199,6 +199,10 @@ EMAIL_USE_TLS = env('EMAIL_USE_TLS')
 EMAIL_NOREPLY = env('EMAIL_NOREPLY') # email sender address
 EMAIL_ORGANIZATION = env('EMAIL_ORGANIZATION') # used in subject line
 
+# for (TEMP?) query execution time throttling server
+EXEC_THROTTLE_HOST = "supervisord"
+EXEC_THROTTLE_PORT = 8675       # short for 8675309 from a 1981 song
+
 GIT_REV = env("GIT_REV")      # supplied by Dokku, returned by /api/version
 LOG_LEVEL = env('LOG_LEVEL').upper()
 MONITOR_API_URL = env('MONITOR_API_URL')

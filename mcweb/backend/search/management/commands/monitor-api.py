@@ -88,6 +88,10 @@ class Command(BaseCommand):
         parser.add_argument("--interval", type=int, default=5,
                             help="interval in minutes")
 
+        parser.add_argument("--user", "-U", default=MONITOR_API_USER)
+
+        parser.add_argument("--force", "-f", action="store_true")
+
     def _get_token(self, user):
         k = Token.objects.filter(user__username=user).values("key").first()
         if k:
@@ -119,11 +123,14 @@ class Command(BaseCommand):
                 j = resp.json() # ensure valid JSON
                 statname = f"monitor-api.{q.name}.{ep}"
                 logger.info("%s %.3f", statname, ms)
-                stats.statsd_client.timing(statname, ms)
+                if stats.statsd_client:
+                    stats.statsd_client.timing(statname, ms)
+                else:
+                    print(statname, ms)
             else:
-                pass            # XXX log error?
+                logger.error("status %d", resp.status_code)
         except Exception as e:
-            pass                # XXX log error?
+            logger.error("exception %r", e, exc_info=True)
     def random_dates(self, q: QueryTuple) -> DateTuple:
         # should use yesterday (UTC)
         last = dt.date(2025, 2, 28) # XXX last in new cluster 5/11/2025
@@ -157,15 +164,24 @@ class Command(BaseCommand):
         interval = options["interval"] * 60
         self.slow_index = 0
 
-        token = self._get_token(MONITOR_API_USER)
+        token = self._get_token(options["user"])
         if not (stats.statsd_client and MONITOR_API_URL and token):
             if _DOKKU:
                 # under supervisord: just go catatonic
                 print("unconfigured; sleeping")
                 while True:
                     time.sleep(24*60*60) # use signal.pause?
+            elif options["force"]:
+                print("forced (for debugging)")
             else:
-                print("unconfigured; exiting")
+                if not stats.statsd_client:
+                    print("statsd not configured")
+                elif not token:
+                    print(MONITOR_API_USER, "user not found")
+                elif not MONITOR_API_URL:
+                    print("MONITOR_API_URL not set")
+                else:
+                    print("not configured??")
                 return
 
         self.headers = {
