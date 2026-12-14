@@ -199,10 +199,6 @@ EMAIL_USE_TLS = env('EMAIL_USE_TLS')
 EMAIL_NOREPLY = env('EMAIL_NOREPLY') # email sender address
 EMAIL_ORGANIZATION = env('EMAIL_ORGANIZATION') # used in subject line
 
-# for (TEMP?) query execution time throttling server
-EXEC_THROTTLE_HOST = "supervisord"
-EXEC_THROTTLE_PORT = 8675       # short for 8675309 from a 1981 song
-
 GIT_REV = env("GIT_REV")      # supplied by Dokku, returned by /api/version
 LOG_LEVEL = env('LOG_LEVEL').upper()
 MONITOR_API_URL = env('MONITOR_API_URL')
@@ -226,6 +222,15 @@ STATSD_HOST = env('STATSD_HOST')
 STATSD_PREFIX = env('STATSD_PREFIX')
 SYSTEM_ALERT = env('SYSTEM_ALERT')
 SYSTEM_TASK_USERNAME = env('SYSTEM_TASK_USERNAME') # owner for system tasks
+
+# query execution time throttling server
+# string (unix domain) or ('addr', port)
+# tested with port 8675 (8675309 truncated).
+THROTTLE_SERVER_ADDR = "data/throttle"
+# total number of query seconds to distribute among active
+# users per clock second. This needs to be determined
+# empirically based on ES cluster capacity?
+THROTTLE_SERVER_SEC = 5.0
 
 # end config
 _env_logger.setLevel(_env_log_level) # restore log level

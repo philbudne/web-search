@@ -1,30 +1,43 @@
 # XXX add MULT / DUMP commands
+# XXX return delay before next request would be accepted on success
+#     (to include in a header for api-client to look at/for)?
 
 """
-management command to run a server for query execution time based throttling.
+Management command to run a server for query execution time based
+throttling.  Goal is to ensure that each user doesn't get more than
+their "fair share" of ES cluster time.  It does NOT implement classes
+(groups of users with priority) or redistribution of unused "windfall"
+time.
 
     "this redistribution of wealth is trickier than I thought"
         - Dennis Moore (Monty Python sketch)
 
 Consider this temporary?  It could no doubt be done using Redis using
-lua scripting, but this was written as a quick test.
+lua scripting, but this was written as a quick test that didn't
+require learning a new language!!
 
-Runs an async TCP server to be able to handle requests in a single
-process to access shared data without locking or risk of deadlock on
-error (async tasks run in one process and only surrender the CPU when
-they "await").
+Also implements checks for concurrent requests, since it ALSO requires
+mutual exclusion!
 
-It's a raw TCP server with two newline terminated requests.  The
+Runs as an async TCP server to be able to handle all requests in a
+single process to ensure exclusive access to shared data without
+locking or risk of deadlock on error (async tasks run in one process
+and only surrender the CPU when they "await").
+
+It's a raw TCP server with two newline terminated commands.  The
 general format is a four-capitol-letter command, a space, and
 arguments, and positive or negative responses indicated by '+' and
-'-'.  (Inspired by the RFC913 "Simple File Transfer Protocol")
+'-'.  (Inspired by the RFC913 "Simple File Transfer Protocol" and
+RFC937 "Post Office Protocol")
 
 A connection (and async task) is created for EACH search API request,
-and used only once.
+and used only once (the connection should be closed when the query
+completes or is otherwise terminated).
 
 CHCK json_object
 
-  Takes a JSON representation of a "Request" dict which contains:
+  Takes a JSON representation of a "CheckReq" object:
+
   uid: string that identifies a user (could be User.id or User.email)
   ep: which API endpoint the request is for
   session: bool, True if connection had Session authentication
@@ -63,18 +76,24 @@ from django.core.management.base import BaseCommand
 from pydantic import BaseModel, ValidationError
 
 # mcweb/
-from settings import EXEC_THROTTLE_PORT, PROVIDERS_TIMEOUT
+from settings import THROTTLE_SERVER_ADDR, THROTTLE_SERVER_SEC, PROVIDERS_TIMEOUT
 
-INITIAL_BALANCE_SEC = 60
+INITIAL_BALANCE_SEC = 60        # seconds of fair share to give new users
+
+# this determines lockout time due to bad simultaneous request accounting:
 IDLE_USER_TIMEOUT_SEC = PROVIDERS_TIMEOUT
-IDLE_USER_CHECK_SEC = 60
+IDLE_USER_CHECK_SEC = 60        # check for idle users once a minute
 
+# don't allow balance larger than longest possible query:
 MAX_BALANCE_MS = PROVIDERS_TIMEOUT * 1000
 
-# right shift for Alpha (3==1/8)
-ALPHA_SHIFT = 3
+# Shift for exponential average.  An AVG_SHIFT of two means that each
+# new time will replace 1/4th of the existing average.  Average is
+# kept shifted LEFT (up) by AVG_SHIFT for better granularity using
+# integer math.
+AVG_SHIFT = 2
 
-Addr: TypeAlias = tuple[str, int] | str
+SockAddr: TypeAlias = tuple[str, int] | str
 
 # endpoint names (URL element after /api/search/) that UI issues
 # parallel requests for (issues "count-over-time" separately first)
@@ -88,9 +107,9 @@ UI_PARALLEL = set([
     "words",
 ])
 
-class Check(BaseModel):   # CHCK request JSON data
+class CheckReq(BaseModel):  # CHCK request JSON data
     uid: str              # user id: arbitrary (user.id or user.email)
-    ep: str               # endpoint (from URL)
+    ep: str               # search endpoint name (from URL)
     session: bool         # session vs token auth
 
 @dataclass                      # gives default init/repr
@@ -109,10 +128,10 @@ class User:
     token_active: int = 0
     new: bool = True
 
-    def handle_time(self, est: int, ms: int, req: Check) -> None:
+    def handle_time(self, est: int, ms: int, req: CheckReq) -> None:
         self.used_at = time.monotonic()
         if self.new:
-            self.avg = ms
+            self.avg = ms << AVG_SHIFT
             self.new = False
         else:
             # exponential average [beta = 1 - alpha]:
@@ -120,16 +139,22 @@ class User:
             #   = new*alpha + old*(1-alpha)
             #   = new*alpha + old - old*alpha
             #   = old + (new - old) * alpha
-            self.avg += (ms - self.avg) >> ALPHA_SHIFT
+
+            # avg is kept shifted up by AVG_SHIFT (ie; divided by
+            # alpha) so no need for shift here.
+            self.avg += (ms - self.avg)
 
         # adjust balance for actual time:
         self.balance_ms += ms - est
         if self.balance_ms < 0:
+            # XXX maybe allow negative balance;
+            # If first query was more than initial allocation,
+            # let users be in debt??
             self.balance_ms = 0
         elif self.balance_ms > MAX_BALANCE_MS:
             self.balance_ms = MAX_BALANCE_MS
 
-    def allow_parallel(self, req: Check) -> bool:
+    def allow_parallel(self, req: CheckReq) -> bool:
         if req.session:         # session auth
             if req.ep in UI_PARALLEL: # ep allowed in parallel
                 # no outstanding request for this endpoint,
@@ -142,31 +167,32 @@ class User:
         else:
             return self.token_active == 0 # one at a time
 
-    def add_active(self, req: Check) -> None:
+    def add_active(self, req: CheckReq) -> None:
         if req.session:
             self.session_active_eps.add(req.ep)
         else:
             self.token_active += 1
 
-    def clear_active(self, req: Check) -> None:
+    def clear_active(self, req: CheckReq) -> None:
         if req.session:
             self.session_active_eps.discard(req.ep)
-        elif self.token_active > 0:
-            self.token_active -= 1
+        else:
+            if self.token_active > 0:
+                self.token_active -= 1
 
 class CheckRet(NamedTuple):
     user: User
     est: int
 
 class ThrottleServer:
-    def __init__(self) -> None:
+    def __init__(self, query_sec_per_second: float) -> None:
         self.users: dict[str, User] = {}
-        self.query_sec_per_second = 5.0
+        self.query_sec_per_second = query_sec_per_second
 
     def handle_check(self,
-                     addr: Addr,
+                     addr: SockAddr,
                      writer: asyncio.StreamWriter,
-                     req: Check) -> CheckRet | None:
+                     req: CheckReq) -> CheckRet | None:
         now = time.monotonic()
         ep = req.ep
         session = req.session
@@ -178,9 +204,11 @@ class ThrottleServer:
             # set initial balance and request average to allow one request
             # to be sent immediately
             user.balance_ms = round(ms_per_sec * INITIAL_BALANCE_SEC)
-            est = user.avg = user.balance_ms - 1
+            est = user.balance_ms - 1
+            # will be replaced on first response because "new" is set:
+            user.avg = est << AVG_SHIFT
         else:
-            est = user.avg
+            est = user.avg >> AVG_SHIFT
             if not user.allow_parallel(req):
                 # XXX could make estimate of when last request might finish
                 delay = max(est // 1000, 1)
@@ -203,6 +231,8 @@ class ThrottleServer:
                 return None
 
             user.balance_ms = new_balance
+
+        print(time.monotonic(), f"{addr} {user!r}")
 
         assert est <= user.balance_ms
         user.last_credit = now
@@ -277,7 +307,7 @@ class ThrottleServer:
 
 
     async def handle_request(self,
-                             addr: Addr,
+                             addr: SockAddr,
                              reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> bool:
         """
@@ -302,7 +332,7 @@ class ThrottleServer:
 
         print(time.monotonic(), f"{addr} {cmd_str}")
         try:
-            req = Check.model_validate(json.loads(cmd_str[5:]))
+            req = CheckReq.model_validate(json.loads(cmd_str[5:]))
         except (ValidationError, ValueError) as e:
             print(time.monotonic(), f"{addr} bad CHCK: {e!r}")
             writer.write(f"-ERR {e!r}".encode())
@@ -329,7 +359,7 @@ class ThrottleServer:
                 writer.write(b"-HUH?\n")
                 return True
 
-            print(time.monotonic(), f"{addr} {uid} {cmd_str}")
+            print(time.monotonic(), f"{addr} {uid} {cmd_str} {ck.user}")
             ms_str = cmd_str[5:]
             if not ms_str.isdigit():
                 print(time.monotonic(), f"{addr} {uid} Bad TIME: {cmd_str}")
@@ -338,6 +368,7 @@ class ThrottleServer:
 
             ms = int(cmd_str[5:])
             ck.user.handle_time(ck.est, ms, req)
+            print(time.monotonic(), f"{addr} {uid} AFTER {ck.user}")
             # no response sent
             return True             # normal close
         except ConnectionResetError:
@@ -345,6 +376,7 @@ class ThrottleServer:
             return False
         finally:
             ck.user.clear_active(req)
+            print(time.monotonic(), addr, uid, "finally", ck.user)
 
     async def expire_users_task(self, max_age: int, period: int) -> None:
         """
@@ -354,14 +386,19 @@ class ThrottleServer:
             self.expire_users(max_age)
             await asyncio.sleep(period)
 
-    async def listener(self, port: int) -> None:
+    async def listener(self, addr: SockAddr) -> None:
         """
         top-level task; called via asyncio.run
         """
 
         # first, in case it fails:
-        # maybe pass reuse_port=True for faster restart?
-        server = await asyncio.start_server(self.handler, "0.0.0.0", port)
+        if isinstance(addr, str):
+            server = await asyncio.start_unix_server(self.handler, addr)
+        else:
+            assert isinstance(addr, tuple) and len(addr) == 2
+            # maybe pass reuse_port=True for faster restart?
+            server = await asyncio.start_server(self.handler, "0.0.0.0", addr[1])
+
         addr = server.sockets[0].getsockname()
         print("Listening on", addr)
 
@@ -370,7 +407,7 @@ class ThrottleServer:
             self.expire_users_task(IDLE_USER_TIMEOUT_SEC, IDLE_USER_CHECK_SEC)
         )
 
-        # Run TCP server, with cleanup if interrupted:
+        # Run connection server; will cleanup if interrupted:
         async with server:
             await server.serve_forever()
 
@@ -378,9 +415,9 @@ class Command(BaseCommand):
     help = 'Run exec-throttle server'
 
     def add_arguments(self, parser):
-        parser.add_argument("--port", type=int, default=EXEC_THROTTLE_PORT,
-                            help=f"TCP port (default: {EXEC_THROTTLE_PORT})")
+        parser.add_argument("--query-sec", type=float, default=THROTTLE_SERVER_SEC,
+                            help=f"Query seconds per second (default: {THROTTLE_SERVER_SEC})")
 
     def handle(self, *args, **options):
-        tserver = ThrottleServer()
-        asyncio.run(tserver.listener(options["port"]))
+        tserver = ThrottleServer(options["query_sec"])
+        asyncio.run(tserver.listener(THROTTLE_SERVER_ADDR))
