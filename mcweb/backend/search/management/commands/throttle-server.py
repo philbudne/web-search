@@ -7,7 +7,7 @@ Management command to run a server for query execution time based
 throttling.  Goal is to ensure that each user doesn't get more than
 their "fair share" of ES cluster time.  It does NOT implement classes
 (groups of users with priority) or redistribution of unused "windfall"
-time.
+time (you can't pick uneaten food off of someone else's plate).
 
     "this redistribution of wealth is trickier than I thought"
         - Dennis Moore (Monty Python sketch)
@@ -64,12 +64,11 @@ requests (as attempts at "parallel" execution)
 
 import asyncio
 import json
+import logging
 import math
 import time
 from dataclasses import dataclass, field
-from functools import partial
-from statistics import stdev
-from typing import NamedTuple, TypeAlias, TypedDict
+from typing import NamedTuple, TypeAlias
 
 # PyPI:
 from django.core.management.base import BaseCommand
@@ -78,10 +77,16 @@ from pydantic import BaseModel, ValidationError
 # mcweb/
 from settings import THROTTLE_SERVER_ADDR, THROTTLE_SERVER_SEC, PROVIDERS_TIMEOUT
 
-INITIAL_BALANCE_SEC = 60        # seconds of fair share to give new users
+logger = logging.getLogger(__name__)
 
-# this determines lockout time due to bad simultaneous request accounting:
+DEBUG_USERS = False
+
+INITIAL_BALANCE_SEC = 10     # seconds of fair share to give new users
+
+# this determines lockout time due to bad simultaneous request accounting
+# must not be smaller than PROVIDERS_TIMEOUT:
 IDLE_USER_TIMEOUT_SEC = PROVIDERS_TIMEOUT
+
 IDLE_USER_CHECK_SEC = 60        # check for idle users once a minute
 
 # don't allow balance larger than longest possible query:
@@ -91,7 +96,10 @@ MAX_BALANCE_MS = PROVIDERS_TIMEOUT * 1000
 # new time will replace 1/4th of the existing average.  Average is
 # kept shifted LEFT (up) by AVG_SHIFT for better granularity using
 # integer math.
-AVG_SHIFT = 2
+AVG_SHIFT = 1
+AVG_DIVISOR = 1 << AVG_SHIFT
+
+MAX_PARALLEL_TOKEN = 2          # max parallel requests for token auth
 
 SockAddr: TypeAlias = tuple[str, int] | str
 
@@ -107,6 +115,11 @@ UI_PARALLEL = set([
     "words",
 ])
 
+class PrefixAdapter(logging.LoggerAdapter):
+    def process(self, msg, kwargs):
+        return f"[{self.extra['prefix']}] {msg}", kwargs
+
+# XXX move to common file for use by client code as well??
 class CheckReq(BaseModel):  # CHCK request JSON data
     uid: str              # user id: arbitrary (user.id or user.email)
     ep: str               # search endpoint name (from URL)
@@ -120,7 +133,7 @@ class User:
     id: str
     used_at: float = 0.0
     last_credit: float = 0.0
-    avg: int = 0          # exp avg of actual times
+    shifted_avg: int = 0        # exp avg of actual times << AVG_SHIFT
     balance_ms: int = 0   # Deficit Round Robin calls this "Defecit Count"
     # active requests by endpoint for session authenticated requests:
     session_active_eps: set[str] = field(default_factory=set)
@@ -128,10 +141,13 @@ class User:
     token_active: int = 0
     new: bool = True
 
-    def handle_time(self, est: int, ms: int, req: CheckReq) -> None:
-        self.used_at = time.monotonic()
+    def handle_time(self, est: int, ms: int, req: CheckReq, share: float) -> float:
+        """
+        return seconds to wait before issuing a new request
+        """
+        self.used_at = now = time.monotonic()
         if self.new:
-            self.avg = ms << AVG_SHIFT
+            self.shifted_avg = ms << AVG_SHIFT
             self.new = False
         else:
             # exponential average [beta = 1 - alpha]:
@@ -139,20 +155,29 @@ class User:
             #   = new*alpha + old*(1-alpha)
             #   = new*alpha + old - old*alpha
             #   = old + (new - old) * alpha
+            # avg is kept shifted up by AVG_SHIFT
+            self.shifted_avg += (ms - self.shifted_avg >> AVG_SHIFT)
 
-            # avg is kept shifted up by AVG_SHIFT (ie; divided by
-            # alpha) so no need for shift here.
-            self.avg += (ms - self.avg)
+            # adjust balance for actual time; allow negative balance
+            # (actual time larger than estimate)
+            self.balance_ms += est - ms
 
-        # adjust balance for actual time:
-        self.balance_ms += ms - est
-        if self.balance_ms < 0:
-            # XXX maybe allow negative balance;
-            # If first query was more than initial allocation,
-            # let users be in debt??
-            self.balance_ms = 0
-        elif self.balance_ms > MAX_BALANCE_MS:
-            self.balance_ms = MAX_BALANCE_MS
+            if self.balance_ms > MAX_BALANCE_MS:
+                self.balance_ms = MAX_BALANCE_MS
+
+        # use avg instead of request because that's what's going
+        # to be tested against when the new request comes in.
+        avg = self.avg()
+        balance = self.pending_balance_ms(now, share)
+        if balance >= avg:
+            # XXX return number of requests that could be sent?
+            # int(balance/avg)??
+            return 0
+        # here with avg > balance; need to wait
+        active = min(1, self.token_active + len(self.session_active_eps))
+        # divide user share among number of clients this user has active:
+        share /= active
+        return (avg - balance) / share # XXX return as negative int??
 
     def allow_parallel(self, req: CheckReq) -> bool:
         if req.session:         # session auth
@@ -165,7 +190,9 @@ class User:
                 # endpoint not allowed in parallel
                 return len(self.session_active_eps) == 0
         else:
-            return self.token_active == 0 # one at a time
+            # if self.new and self.token_active: return False??
+            # here before request included as active:
+            return self.token_active < MAX_PARALLEL_TOKEN
 
     def add_active(self, req: CheckReq) -> None:
         if req.session:
@@ -180,6 +207,18 @@ class User:
             if self.token_active > 0:
                 self.token_active -= 1
 
+    def pending_balance_ms(self, now: float, ms_per_sec: float) -> int:
+        """
+        return the user's current effective balance,
+        including credit for time since last payday
+        """
+        since = now - self.last_credit
+        credit = int(ms_per_sec * since)
+        return min(self.balance_ms + credit, 2*self.avg())
+
+    def avg(self) -> float:
+        return self.shifted_avg / AVG_DIVISOR
+
 class CheckRet(NamedTuple):
     user: User
     est: int
@@ -188,9 +227,10 @@ class ThrottleServer:
     def __init__(self, query_sec_per_second: float) -> None:
         self.users: dict[str, User] = {}
         self.query_sec_per_second = query_sec_per_second
+        self.id = 0
 
     def handle_check(self,
-                     addr: SockAddr,
+                     loguser: PrefixAdapter,
                      writer: asyncio.StreamWriter,
                      req: CheckReq) -> CheckRet | None:
         now = time.monotonic()
@@ -198,48 +238,52 @@ class ThrottleServer:
         session = req.session
 
         user = self.users.get(req.uid, None)
-        ms_per_sec = self.fair_share_ms()
-        if not user:
-            self.users[req.uid] = user = User(id=req.uid)
+        if not user:            # new user
+            self.users[req.uid] = user = User(id=req.uid, used_at=now, last_credit=now)
+            ms_per_sec = self.fair_share_ms() # after user created!!
             # set initial balance and request average to allow one request
             # to be sent immediately
             user.balance_ms = round(ms_per_sec * INITIAL_BALANCE_SEC)
             est = user.balance_ms - 1
-            # will be replaced on first response because "new" is set:
-            user.avg = est << AVG_SHIFT
+            # will be replaced on first response because "new" is set,
+            # but will be used for est WAIT response (below) until
+            # response comes in.
+            user.shifted_avg = 2000 << AVG_SHIFT
         else:
-            est = user.avg >> AVG_SHIFT
-            if not user.allow_parallel(req):
-                # XXX could make estimate of when last request might finish
-                delay = max(est // 1000, 1)
-                writer.write(f"-WAIT {delay}\n".encode())
-                print(time.monotonic(), f"{addr} {req.uid} wait {delay} (parallel)")
-                return None
+            user.used_at = now      # keep alive
+            ms_per_sec = self.fair_share_ms()
 
-            # generate new credit based on CURRENT fair share
-            # and last pay day.
-            since = now - user.last_credit
-            new_balance = user.balance_ms + int(ms_per_sec * since)
+        est = user.avg()
+        if not user.allow_parallel(req):
+            delay = max(int(est // 1000), 1) # seconds
+            writer.write(f"-WAIT {delay}\n".encode())
+            if DEBUG_USERS:
+                loguser.info("%r WAIT %d (parallel)", user, delay)
+            else:
+                loguser.info("WAIT %d (parallel)", delay)
+            return None
 
-            # if new balance insufficient, estimate when (at current)
-            # rate the user will have a large enough balance:
-            if est > new_balance:
-                wait_ms = est - new_balance
-                delay = round(wait_ms / ms_per_sec)
-                writer.write(f"-WAIT {delay}\n".encode())
-                print(time.monotonic(), f"{addr} {req.uid} wait {delay}")
-                return None
+        # generate new credit based on CURRENT fair share and last
+        # pay day (don't update balance unless request allowed to proceed).
+        new_balance = user.pending_balance_ms(now, ms_per_sec)
+        loguser.info("est %d new_bal %d", est, new_balance)
 
-            user.balance_ms = new_balance
+        # if new balance insufficient, estimate when (at current rate)
+        # the user will have a large enough balance:
+        if est > new_balance:
+            wait_ms = est - new_balance
+            delay = max(int(wait_ms / ms_per_sec + 0.5), 1) # seconds
+            writer.write(f"-WAIT {delay}\n".encode())
+            loguser.info("WAIT %d", delay)
+            return None
 
-        print(time.monotonic(), f"{addr} {user!r}")
+        user.balance_ms = new_balance
+
+        if DEBUG_USERS:
+            loguser.debug("%r", user)
 
         assert est <= user.balance_ms
         user.last_credit = now
-
-        # only updated if request allowed.  forces faster
-        # expiration if jammed due to bad "active" bookkeeping.
-        user.used_at = now      # keep alive
 
         # subtract from balance now, in case parallel requests allowed
         user.balance_ms -= est
@@ -250,7 +294,7 @@ class ThrottleServer:
         user.add_active(req)
 
         writer.write(b"+OK\n")      # give affirmative response
-        print(time.monotonic(), addr, req.uid, "OK")
+        loguser.info("OK")
 
         return CheckRet(user=user, est=est)
 
@@ -266,19 +310,26 @@ class ThrottleServer:
             if user.used_at < oldest:
                 expired.append(uid) # can't delete while iterating!
         for uid in expired:
-            print(time.monotonic(), "expiring", uid)
+            logger.info("expiring %s", uid)
             self.users.pop(uid)
 
 
     def fair_share_ms(self) -> float:
         """
         Return the rate at which users accumulate balance
+        in milliseconds per second.
         """
-
-        nusers = len(self.users) or 1
+        nusers = 0
+        now = time.monotonic()
+        for user in self.users.values():
+            # XXX keep smoothed delta and add, rather than doubling??
+            if user.new or (now - user.used_at) <= user.avg()*2:
+                nusers += 1
+        if nusers == 0:
+            nusers = 1
         ms = self.query_sec_per_second * 1000 / nusers # get ms/second/user
 
-        print(f"{nusers} users, fair share = {ms:.1} ms/sec")
+        logger.debug("%d users, fair share = %.1f ms/sec", nusers, ms)
         return ms
 
     async def handler(self,
@@ -288,26 +339,31 @@ class ThrottleServer:
         Run as task for each new connections
         """
         addr = writer.get_extra_info("peername")
-        print(time.monotonic(), addr, "new connection")
+        if not addr:           # unix domain sockets client end not bound
+            addr = str(self.id)
+            self.id += 1
+
+        logaddr = PrefixAdapter(logger, {"prefix": addr})
+
+        logaddr.debug("new connection")
         normal_close = True
         try:
-            normal_close = await self.handle_request(addr, reader, writer)
+            normal_close = await self.handle_request(logaddr, reader, writer)
         except:
             normal_close = False
             raise
         finally:
             if normal_close:
-                print(time.monotonic(), addr, "closing")
+                logaddr.debug("closing")
                 writer.close()
             else:
-                print(time.monotonic(), addr, "aborting")
+                logaddr.warning("aborting")
                 writer.transport.abort() # ReSeT the connection, discard data
             await writer.wait_closed()
-            print(time.monotonic(), addr, "closed")
-
+            logaddr.info("closed")
 
     async def handle_request(self,
-                             addr: SockAddr,
+                             logaddr: PrefixAdapter,
                              reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> bool:
         """
@@ -320,63 +376,72 @@ class ThrottleServer:
 
         cmd = await reader.readline()
         if not cmd:
-            print(time.monotonic(), f"{addr} EOF waiting for CHCK")
+            logaddr.warning("EOF waiting for CHCK")
             return False
 
         cmd_str = cmd.strip().decode()
         if not cmd_str.startswith("CHCK "):
             # XXX handle SHOW & MULT commands?
-            print(time.monotonic(), f"{addr} expected CHCK: {cmd_str}")
+            logaddr.error("expected CHCK got %s", cmd_str)
             writer.write(b"-HUH?\n")
             return True         # normal close to let error thru
 
-        print(time.monotonic(), f"{addr} {cmd_str}")
+        logaddr.debug("%s", cmd_str)
         try:
             req = CheckReq.model_validate(json.loads(cmd_str[5:]))
         except (ValidationError, ValueError) as e:
-            print(time.monotonic(), f"{addr} bad CHCK: {e!r}")
+            logaddr.error("bad CHCK got %r", e)
             writer.write(f"-ERR {e!r}".encode())
             return True         # normal close to let error thru
 
-        ck = self.handle_check(addr, writer, req)
+        loguser = PrefixAdapter(logaddr, {"prefix": req.uid})
+        ck = self.handle_check(loguser, writer, req)
         if ck is None:
             return True
 
         try:
-            uid = req.uid       # for logging
-
             # wait for TIME command
             cmd = await reader.readline()
             if not cmd:
                 # here only if API closed before getting a response from ES
                 # (caught an exception?)
-                print(time.monotonic(), f"{addr} {uid} EOF waiting for TIME")
+                loguser.warning("EOF waiting for TIME")
                 return False
 
             cmd_str = cmd.decode().strip()
             if not cmd_str.startswith("TIME "):
-                print(time.monotonic(), f"{addr} {uid} Bad cmd: {cmd_str}")
+                loguser.error("expecting TIME got: %s", cmd_str)
                 writer.write(b"-HUH?\n")
                 return True
 
-            print(time.monotonic(), f"{addr} {uid} {cmd_str} {ck.user}")
+            if DEBUG_USERS:
+                loguser.debug("%s %r", cmd_str, ck.user)
+
             ms_str = cmd_str[5:]
             if not ms_str.isdigit():
-                print(time.monotonic(), f"{addr} {uid} Bad TIME: {cmd_str}")
+                loguser.error("Bad TIME: %s", ms_str)
                 writer.write(b"-MS??\n")
                 return True
 
             ms = int(cmd_str[5:])
-            ck.user.handle_time(ck.est, ms, req)
-            print(time.monotonic(), f"{addr} {uid} AFTER {ck.user}")
-            # no response sent
+            delay = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
+            delay_ms = int(delay*1000 + 0.999)
+            if delay_ms == 0:
+                writer.write(b"+OK\n") # give affirmative response
+            else:
+                writer.write(f"-WAIT {delay_ms}\n".encode())
+            if DEBUG_USERS:
+                loguser.debug("AFTER %r delay %d", ck.user, delay)
+            else:
+                loguser.debug("AFTER delay %d", delay)
             return True             # normal close
         except ConnectionResetError:
-            print(time.monotonic(), addr, uid, "connection reset")
+            loguser.warning("connection reset")
             return False
         finally:
             ck.user.clear_active(req)
-            print(time.monotonic(), addr, uid, "finally", ck.user)
+            if DEBUG_USERS:
+                loguser.debug("finally %r", ck.user)
 
     async def expire_users_task(self, max_age: int, period: int) -> None:
         """
@@ -394,13 +459,13 @@ class ThrottleServer:
         # first, in case it fails:
         if isinstance(addr, str):
             server = await asyncio.start_unix_server(self.handler, addr)
+            logger.info("Listening at %r", addr)
         else:
             assert isinstance(addr, tuple) and len(addr) == 2
             # maybe pass reuse_port=True for faster restart?
             server = await asyncio.start_server(self.handler, "0.0.0.0", addr[1])
-
-        addr = server.sockets[0].getsockname()
-        print("Listening on", addr)
+            bound = server.sockets[0].getsockname()
+            logger.info("Listening on %r", bound)
 
         # launch task to expire users, update fair share
         asyncio.create_task(

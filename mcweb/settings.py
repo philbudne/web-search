@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 import os
 import sys
+import socket                   # hostname
 
 # PyPI
 import dj_database_url
@@ -227,10 +228,19 @@ SYSTEM_TASK_USERNAME = env('SYSTEM_TASK_USERNAME') # owner for system tasks
 # string (unix domain) or ('addr', port)
 # tested with port 8675 (8675309 truncated).
 THROTTLE_SERVER_ADDR = "data/throttle"
-# total number of query seconds to distribute among active
-# users per clock second. This needs to be determined
-# empirically based on ES cluster capacity?
-THROTTLE_SERVER_SEC = 5.0
+
+# Maximum number of (effective) full time queries to allow running at
+# once.  Or the number of query seconds made available for each second
+# of elapsed time.  If the number of active users is lower than this
+# number, each user will accumulate more than one second of query time
+# per elapsed second (and each user could run back-to-back slow
+# queries, or even simultaneous queries if allowed).  As the number of
+# users increases above this number, users will accumulate query time
+# slower than elapsed time (and will need to wait between queries).
+# By attaching RateLimit headers to successful responses, the server
+# could communicate whether a new query can be issued immediately, or
+# how long the client needs to wait.
+THROTTLE_SERVER_SEC = 10.0
 
 # end config
 _env_logger.setLevel(_env_log_level) # restore log level
@@ -415,34 +425,37 @@ LOGGING = {
     },
 }
 
+executable = os.path.basename(sys.argv[0])
+if (executable in {"gunicorn", "uvicorn", "daphne", "hypercorn", "uwsgi"} or
+    sys.argv[0].endswith("manage.py") and "runserver" in sys.argv):
+    prog = "server"
+elif sys.argv[0].endswith("manage.py") and len(sys.argv) > 1:
+    prog = sys.argv[1]       # command MUST be first arg?
+else:
+    prog = executable
+
+formatter_defaults = {
+    "hostname": socket.gethostname().split('.')[0], # host/container w/o domain
+    "prog": prog,
+}
+
+# uses formatter_defaults from above
+# (NOTE: rss-fetcher uses same format)
+format = '%(asctime)s %(hostname)s %(prog)s %(levelname)s: %(message)s'
+
 # set up handlers based on environment
 _DOKKU = os.environ.get("DYNO") is not None
 if _DOKKU:
     from mcweb.backend.util.syslog_config import SYSLOG_SOCKET
-    import socket
 
     _SYSLOG_FORMATTER = 'syslog'
-
-    hostname = socket.gethostname().split('.')[0] # host/container w/o domain
-
-    # in Python 3.12 can use:
-    # format = '%(asctime)s %(hostname)s %(levelname)s: %(message)s'
-    format = f'%(asctime)s {hostname} %(levelname)s: %(message)s'
-
     LOGGING['formatters'][_SYSLOG_FORMATTER] = {
         'format': format, # format NOT fmt as in the Formatter object
-        'defaults': {    # used in Python >= 3.12
-            'hostname': hostname
-        },
+        'defaults': formatter_defaults
     }
     _BRIEF_FORMATTER = 'brief'
     LOGGING['formatters'][_BRIEF_FORMATTER] = {
-        'format':'%(message)s'
-    }
-
-    _BRIEF_FORMATTER = 'brief'
-    LOGGING['formatters'][_BRIEF_FORMATTER] = {
-        'format':'%(message)s'
+        'format':'%(message)s'  # used for raw JSON!!
     }
 
     def add_syslog_handler(facility: int, add_to_loggers: list[str], formatter:str):
@@ -475,10 +488,17 @@ if _DOKKU:
     add_syslog_handler(1, ['request_logger'], _BRIEF_FORMATTER)
 else:
     # not under Dokku: log to stderr:
-    LOGGING['handlers']['console'] = {
-        'class': 'logging.StreamHandler',
+    _CONSOLE_HANDLER = 'console'
+    _CONSOLE_FORMATTER = 'console_formatter'
+    LOGGING['formatters'][_CONSOLE_FORMATTER] = {
+        'format': format, # format NOT fmt as in the Formatter object
+        'defaults': formatter_defaults
     }
-    LOGGING['root']['handlers'].append('console')
+    LOGGING['handlers'][_CONSOLE_HANDLER] = {
+        'class': 'logging.StreamHandler',
+        'formatter': _CONSOLE_FORMATTER,
+    }
+    LOGGING['root']['handlers'].append(_CONSOLE_HANDLER)
 
 CACHES = {
     'default': {

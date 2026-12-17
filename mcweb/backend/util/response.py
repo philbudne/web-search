@@ -99,12 +99,15 @@ def quota_exceeded(exc: Exception, request: HttpRequest) -> HttpResponse:
     return error_response(str(exc), exc=exc, request=request)
 
 
-def rate_exceeded(exc: Exception, request: HttpRequest) -> HttpResponse:
+def rate_exceeded(request: HttpRequest, after: int) -> HttpResponse:
     # return standard format JSON response for
     # mediacloud.error.APIResponseError
-    return error_response(
+    resp = error_response(
         msg="rate limited",
         request=request,
         response_type=HttpResponseRatelimited, # 429
         temporary=True
     )
+    if after:
+        resp["Retry-After"] = str(after)
+    return resp

@@ -2,10 +2,12 @@
 Search API Endpoints (No ViewSets here!)
 """
 
+import contextlib               # throttle-server
 import csv
 import datetime as dt
 import json
 import logging
+import socket                   # throttle-server
 import time
 
 # PyPI
@@ -29,7 +31,7 @@ from mc_providers.exceptions import (
 )
 
 # mcweb
-from settings import ALL_URLS_CSV_EMAIL_MAX, ALL_URLS_CSV_EMAIL_MIN, AVAILABLE_PROVIDERS, API_PYTHON_CLIENT
+from settings import ALL_URLS_CSV_EMAIL_MAX, ALL_URLS_CSV_EMAIL_MIN, AVAILABLE_PROVIDERS, API_PYTHON_CLIENT, THROTTLE_SERVER_ADDR
 
 # mcweb/util
 from util.cache import cache_by_kwargs, mc_providers_cacher
@@ -160,11 +162,74 @@ def handle_429(func):
     Need this additional 429 error handler so that it can be caught in correct decorator order
     """
     def _handler(request):
-
         try:
             return func(request)
         except Ratelimited as e:
-            return rate_exceeded(e, request)
+            return rate_exceeded(request, 0)
+    return _handler
+
+def exec_throttle(func):
+    """
+    EXPERIMENTAL!!!
+
+    Try throttling based on query execution time;
+    because accurate bookkeeping requires mutually exclusive data access,
+    currently implemented in manage "throttle-server" process, and because
+    limiting concurrent requests ALSO requires accurate bookkeeping,
+    the server implements that as well!!
+
+    """
+    def _handler(request):
+        sock: None | socket.socket = None
+        if not request.user.is_staff and request.path.startswith("/api/search/") and THROTTLE_SERVER_ADDR:
+            ep = request.path.split("/")[3]
+            try:
+                if isinstance(THROTTLE_SERVER_ADDR, str):
+                    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                else:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.settimeout(0.05)
+                sock.connect(THROTTLE_SERVER_ADDR)
+                req = {             # XXX CheckReq
+                    "uid": request.user.email,
+                    "ep": ep,
+                    "session": isinstance(request.successful_authenticator, SessionAuthentication)
+                }
+                rstr = json.dumps(req)
+                sock.send(f"CHCK {rstr}\n".encode())
+                resp = sock.recv(1024).strip().decode()
+                # ignore response for now!
+                print("exec_throttle", rstr, ">>>>>", resp, resp[0])
+                if resp[0] != "+":
+                    with contextlib.suppress(Exception):
+                        sock.close()
+                    if resp.startswith("-WAIT "):
+                        after = int(resp[5:])
+                    else:
+                        after = 0
+                    return rate_exceeded(request, after)
+
+                t0 = time.monotonic()
+            except:
+                if sock:
+                    with contextlib.suppress(Exception):
+                        sock.close()
+                    sock = None
+
+        try:
+            result = func(request)
+            if sock and result.status_code == 200:
+                ms = max(round((time.monotonic() - t0)*1000), 1)
+                with contextlib.suppress(Exception):
+                    sock.send(f"TIME {ms}\n".encode()) # on success only
+                # XXX wait for response with fair-share/second
+                # to create an x-mc-delay-ms: header?
+        finally:
+            if sock:
+                with contextlib.suppress(Exception):
+                    sock.close()
+
+        return result
     return _handler
 
 @api_stats  # PLEASE KEEP FIRST!
@@ -174,6 +239,7 @@ def handle_429(func):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def total_count(request):
     pq = parse_query(request)
 
@@ -229,6 +295,7 @@ def _count_over_time(request, pq):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def count_over_time(request):
     pq = parse_query(request)
     normalized, results = _count_over_time(request, pq)
@@ -242,6 +309,7 @@ def count_over_time(request):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def count_by_source_over_interval(request):
     """
     API endpoint to perform a 2-D aggregation
@@ -344,6 +412,7 @@ def count_by_source_over_interval(request):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def sample(request):
     """
     Return a (single page) random sample of stories.
@@ -362,6 +431,7 @@ def sample(request):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def story_detail(request):
     """
     Return a story given story_id and platform.
@@ -394,6 +464,7 @@ def _sources(request, pq):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def sources(request):
     pq = parse_query(request, limit=100)
     response = _sources(request, pq)
@@ -435,6 +506,7 @@ def _languages(request, pq):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def languages(request):
     pq = parse_query(request)
     response = _languages(request, pq)
@@ -466,6 +538,7 @@ def download_languages_csv(request):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def story_list(request):
     pq = parse_query(request)
 
@@ -510,6 +583,7 @@ def _words(request, pq):
 @permission_classes([IsAuthenticated])
 @handle_429
 @ratelimit(key="user", rate=query_rate)
+@exec_throttle
 def words(request):
     pq = parse_query(request)
     response = _words(request, pq)
@@ -579,6 +653,7 @@ def _total_for_all_queries(request, parsed_queries):
 @action(detail=False)
 @handle_429
 @ratelimit(key="user", rate=CSV_RATE_LIMIT) # TEMP
+@exec_throttle
 def download_all_content_csv(request):
     parsed_queries = parsed_query_state(request) # handles POST!
 
