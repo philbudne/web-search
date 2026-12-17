@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 DEBUG_USERS = False
 
 INITIAL_BALANCE_SEC = 10     # seconds of fair share to give new users
+INITIAL_AVERAGE_MS = 2000
 
 # this determines lockout time due to bad simultaneous request accounting
 # must not be smaller than PROVIDERS_TIMEOUT:
@@ -96,8 +97,7 @@ MAX_BALANCE_MS = PROVIDERS_TIMEOUT * 1000
 # new time will replace 1/4th of the existing average.  Average is
 # kept shifted LEFT (up) by AVG_SHIFT for better granularity using
 # integer math.
-AVG_SHIFT = 1
-AVG_DIVISOR = 1 << AVG_SHIFT
+AVG_SHIFT = 2
 
 MAX_PARALLEL_TOKEN = 2          # max parallel requests for token auth
 
@@ -117,7 +117,10 @@ UI_PARALLEL = set([
 
 class PrefixAdapter(logging.LoggerAdapter):
     def process(self, msg, kwargs):
-        return f"[{self.extra['prefix']}] {msg}", kwargs
+        return f"{self.extra['prefix']} {msg}", kwargs
+
+def prefix_logger(logger: logging.Logger | PrefixAdapter, prefix: str) -> PrefixAdapter:
+    return PrefixAdapter(logger, {"prefix": prefix})
 
 # XXX move to common file for use by client code as well??
 class CheckReq(BaseModel):  # CHCK request JSON data
@@ -133,7 +136,7 @@ class User:
     id: str
     used_at: float = 0.0
     last_credit: float = 0.0
-    shifted_avg: int = 0        # exp avg of actual times << AVG_SHIFT
+    shifted_avg: int = 0        # exp avg ms of actual times << AVG_SHIFT
     balance_ms: int = 0   # Deficit Round Robin calls this "Defecit Count"
     # active requests by endpoint for session authenticated requests:
     session_active_eps: set[str] = field(default_factory=set)
@@ -167,8 +170,8 @@ class User:
 
         # use avg instead of request because that's what's going
         # to be tested against when the new request comes in.
-        avg = self.avg()
         balance = self.pending_balance_ms(now, share)
+        avg = self.avg_ms()
         if balance >= avg:
             # XXX return number of requests that could be sent?
             # int(balance/avg)??
@@ -190,8 +193,7 @@ class User:
                 # endpoint not allowed in parallel
                 return len(self.session_active_eps) == 0
         else:
-            # if self.new and self.token_active: return False??
-            # here before request included as active:
+            # here before new request included as active
             return self.token_active < MAX_PARALLEL_TOKEN
 
     def add_active(self, req: CheckReq) -> None:
@@ -213,11 +215,23 @@ class User:
         including credit for time since last payday
         """
         since = now - self.last_credit
-        credit = int(ms_per_sec * since)
-        return min(self.balance_ms + credit, 2*self.avg())
+        credit = int(ms_per_sec * since + 0.5)
+        return min(self.balance_ms + credit, 2*self.avg_ms())
 
-    def avg(self) -> float:
-        return self.shifted_avg / AVG_DIVISOR
+    def avg_ms(self) -> int:
+        """
+        return user average in ms
+        """
+        return self.shifted_avg >> AVG_SHIFT
+
+    def active(self, now: float) -> bool:
+        """
+        return True if user is "active"
+        """
+        if self.new:
+            return True
+        max_idle_sec = self.avg_ms() / 1000 * 2
+        return (now - self.used_at) <= max_idle_sec
 
 class CheckRet(NamedTuple):
     user: User
@@ -243,17 +257,17 @@ class ThrottleServer:
             ms_per_sec = self.fair_share_ms() # after user created!!
             # set initial balance and request average to allow one request
             # to be sent immediately
-            user.balance_ms = round(ms_per_sec * INITIAL_BALANCE_SEC)
+            user.balance_ms = int(ms_per_sec * INITIAL_BALANCE_SEC + 0.5)
             est = user.balance_ms - 1
             # will be replaced on first response because "new" is set,
             # but will be used for est WAIT response (below) until
             # response comes in.
-            user.shifted_avg = 2000 << AVG_SHIFT
+            user.shifted_avg = INITIAL_AVERAGE_MS << AVG_SHIFT
         else:
             user.used_at = now      # keep alive
             ms_per_sec = self.fair_share_ms()
 
-        est = user.avg()
+        est = user.avg_ms()
         if not user.allow_parallel(req):
             delay = max(int(est // 1000), 1) # seconds
             writer.write(f"-WAIT {delay}\n".encode())
@@ -323,7 +337,7 @@ class ThrottleServer:
         now = time.monotonic()
         for user in self.users.values():
             # XXX keep smoothed delta and add, rather than doubling??
-            if user.new or (now - user.used_at) <= user.avg()*2:
+            if user.active(now):
                 nusers += 1
         if nusers == 0:
             nusers = 1
@@ -343,7 +357,7 @@ class ThrottleServer:
             addr = str(self.id)
             self.id += 1
 
-        logaddr = PrefixAdapter(logger, {"prefix": addr})
+        logaddr = prefix_logger(logger, addr)
 
         logaddr.debug("new connection")
         normal_close = True
@@ -391,10 +405,10 @@ class ThrottleServer:
             req = CheckReq.model_validate(json.loads(cmd_str[5:]))
         except (ValidationError, ValueError) as e:
             logaddr.error("bad CHCK got %r", e)
-            writer.write(f"-ERR {e!r}".encode())
+            writer.write(f"-ERR {e!r}\n".encode())
             return True         # normal close to let error thru
 
-        loguser = PrefixAdapter(logaddr, {"prefix": req.uid})
+        loguser = prefix_logger(logaddr, req.uid)
         ck = self.handle_check(loguser, writer, req)
         if ck is None:
             return True
