@@ -28,50 +28,84 @@ class TestReq:
     ms: int
     session: bool
 
+STAFF = {
+    # usernames as they appear in requests.log (JSON)
+    'Sous-Chef',
+    'aperhala',
+    'elboardman@gmail.com',
+    'fbermejoa@gmail.com',
+    'feminicide-story-processor-bot',
+    'fewsnet',
+    'phil.budne',
+    'phil.budne@gmail.com',
+    'r.bhargava@northeastern.edu',
+    'rss-fetcher',
+    'ryan.mcgrady@gmail.com',
+}
+
+def is_staff(user: str) -> bool:
+    return user.endswith(("@mediacloud.org", "@northeastern.edu")) or user in STAFF
+
+def read_csv(fname: str) -> list[TestReq]:
+    """
+    read phil's CSV summarized requests.log files
+    """
+
+    requests = []
+    skipped = set()
+    with open(fname) as f:
+        for row in csv.DictReader(f):
+            user = row["user"]
+            if is_staff(user):
+                if user not in skipped:
+                    logger.info("skipping staff user %s", user)
+                    skipped.add(user)
+                continue
+            ts = dt.datetime.fromisoformat(row["ts"] + "+00:00")
+            ep = row["endpoint"]
+            ms = int(row["ms"])
+            session = row["ua"].startswith("Mozilla/")
+            start = ts.timestamp() - ms/1000
+            requests.append(TestReq(start=start, ep=ep, user=user, ms=ms, session=session))
+    return requests
+
+def read_json(fname: str) -> list[TestReq]:
+    requests = []
+    skipped = set()
+    with open(fname) as f:
+        for line in f:
+            j = json.loads(line.strip())
+
+            user = j["user"]
+            if is_staff(user):
+                if user not in skipped:
+                    logger.info("skipping staff user %s", user)
+                    skipped.add(user)
+                continue
+            ts = dt.datetime.fromisoformat(j["timestamp"] + "+00:00")
+            path = j["path"]
+            if not path.startswith("/api/search/"):
+                continue
+            ep = path.split("/")[3]
+            sec = j["duration"]
+            start = ts.timestamp() - sec
+            session = j["has_session"]
+            requests.append(TestReq(start=start, ep=ep, user=user, ms=int(sec*1000), session=session))
+    return requests
+
 class TestRunner:
     """
-    class to read a summaried requests.log CSV file
+    class to read a summaried requests.log file
     and drive a throttle-server running in another process.
 
     Each request runs as an async task.
     """
-    STAFF = {
-        # usernames as they appear in requests.log (JSON)
-        'Sous-Chef',
-        'aperhala',
-        'elboardman@gmail.com',
-        'fbermejoa@gmail.com',
-        'feminicide-story-processor-bot',
-        'fewsnet',
-        'phil.budne',
-        'phil.budne@gmail.com',
-        'r.bhargava@northeastern.edu',
-        'rss-fetcher',
-        'ryan.mcgrady@gmail.com',
-    }
-
-    async def run(self, fname: str):
+    async def run(self, fname: str, csv_file: bool):
         logger.info("Running test with input %s", fname)
-        requests = []
-        skipped = set()
-        with open(fname) as f:
-            # read phil's CSV summarized requests.log files
-            # XXX maybe accept original JSON as well?
-            for row in csv.DictReader(f):
-                user = row["user"]
-                if user.endswith(("@mediacloud.org", "@northeastern.edu")) or user in self.STAFF:
-                    if user not in skipped:
-                        logger.info("skipping staff user %s", user)
-                        skipped.add(user)
-                    continue
-                if user == "fewsnet":
-                    breakpoint()
-                ts = dt.datetime.fromisoformat(row["ts"])
-                ep = row["endpoint"]
-                ms = int(row["ms"])
-                session = row["ua"].startswith("Mozilla/")
-                start = ts.timestamp() - ms/1000
-                requests.append(TestReq(start=start, ep=ep, user=user, ms=ms, session=session))
+        if csv_file:
+            requests = read_csv(fname)
+        else:
+            requests = read_json(fname)
         requests.sort(key=lambda x: x.start) # sort in place
         t0 = requests[0].start
 
@@ -114,8 +148,9 @@ class Command(BaseCommand):
     help = 'Test throttle-server'
 
     def add_arguments(self, parser):
-        parser.add_argument("csv_file")
+        parser.add_argument("--csv", action="store_true")
+        parser.add_argument("file")
 
     def handle(self, *args, **options):
         t = TestRunner()
-        asyncio.run(t.run(options["csv_file"]))
+        asyncio.run(t.run(options["file"], options["csv"]))
