@@ -217,19 +217,21 @@ def exec_throttle(func):
                     sock = None
 
         try:
-            result = func(request)
-            if sock and result.status_code == 200:
-                ms = max(round((time.monotonic() - t0)*1000), 1)
+            response = func(request)
+            if sock and response.status_code == 200:
+                ms = max(int((time.monotonic() - t0)*1000+0.5), 1)
                 with contextlib.suppress(Exception):
-                    sock.send(f"TIME {ms}\n".encode()) # on success only
-                # XXX wait for response with fair-share/second
-                # to create an x-mc-delay-ms: header?
+                    sock.send(f"TIME {ms}\n".encode()) # on success
+                # wait for throttle server response, use to add
+                # X-RateLimit-Reset: sec (if wait needed) or
+                # X-RateLimit-Limit: 1 (if OK to send now)
+                # headers to response??
         finally:
             if sock:
                 with contextlib.suppress(Exception):
                     sock.close()
 
-        return result
+        return response
     return _handler
 
 @api_stats  # PLEASE KEEP FIRST!
