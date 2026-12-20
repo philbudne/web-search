@@ -70,6 +70,9 @@ def read_csv(fname: str) -> list[TestReq]:
     return requests
 
 def read_json(fname: str) -> list[TestReq]:
+    """
+    read requests.log JSON file
+    """
     requests = []
     skipped = set()
     with open(fname) as f:

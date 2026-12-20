@@ -93,11 +93,15 @@ IDLE_USER_CHECK_SEC = 60        # check for idle users once a minute
 # don't allow balance larger than longest possible query:
 MAX_BALANCE_MS = PROVIDERS_TIMEOUT * 1000
 
-# Shift for exponential average.  An AVG_SHIFT of two means that each
-# new time will replace 1/4th of the existing average.  Average is
-# kept shifted LEFT (up) by AVG_SHIFT for better granularity using
+# Shift for exponential average.  An AVG_SHIFT of three means that
+# each new time will replace 1/8th of the existing average.  Average
+# is kept shifted LEFT (up) by AVG_SHIFT for better granularity using
 # integer math.
-AVG_SHIFT = 2
+AVG_SHIFT = 3
+
+# Shift for exponentially weighted smoothed mean difference
+# (measurement of variance of average)
+SMD_SHIFT = 2
 
 MAX_PARALLEL_TOKEN = 2          # max parallel requests for token auth
 
@@ -116,6 +120,11 @@ UI_PARALLEL = set([
 ])
 
 class PrefixAdapter(logging.LoggerAdapter):
+    """
+    pseudo-logger that appends a prefix to the message.
+    Instantiated by prefix_logger function.
+    """
+
     def process(self, msg, kwargs):
         return f"{self.extra['prefix']} {msg}", kwargs
 
@@ -135,52 +144,82 @@ class User:
     """
     id: str
     used_at: float = 0.0
-    last_credit: float = 0.0
-    shifted_avg: int = 0        # exp avg ms of actual times << AVG_SHIFT
-    balance_ms: int = 0   # Deficit Round Robin calls this "Defecit Count"
+
+    # User's balance of accumulated request time credit, accumulated
+    # at a rate of "fair_share" ms per second since `last_credit` time.
+    # "Deficit Round Robin" calls this "Defecit Count"
+    balance_ms: int = 0
+    last_credit: float = 0.0 # time.monotonic of last addition to balance
+
+    shifted_avg: int = 0    # exp avg ms of actual times << AVG_SHIFT
+    shifted_smd: int = 0    # smoothed mean difference << SMD_SHIFT
+
     # active requests by endpoint for session authenticated requests:
     session_active_eps: set[str] = field(default_factory=set)
     # active requests for token authenticated requests:
     token_active: int = 0
+
+    # Have sent a first query to ES, but have not yet seen a response;
     new: bool = True
 
-    def handle_time(self, est: int, ms: int, req: CheckReq, share: float) -> float:
+    def handle_time(self, est_ms: int, ms: int, req: CheckReq, share: float) -> float:
         """
-        return seconds to wait before issuing a new request
+        Here with actual query duration; update averages, returns seconds
+        user needs to wait before a new request will be serviced for
+        inclusion in an HTTP header.
         """
         self.used_at = now = time.monotonic()
         if self.new:
             self.shifted_avg = ms << AVG_SHIFT
+            self.shifted_smd = 0
             self.new = False
         else:
             # exponential average [beta = 1 - alpha]:
-            # newavg = new*alpha + old*beta 
-            #   = new*alpha + old*(1-alpha)
-            #   = new*alpha + old - old*alpha
-            #   = old + (new - old) * alpha
+            # newavg = new*alpha + oldavg*beta
+            #   = new*alpha + oldavg*(1-alpha)
+            #   = new*alpha + oldavg - oldavg*alpha
+            #   = oldavg + (new - oldavg) * alpha
+            #
             # avg is kept shifted up by AVG_SHIFT
-            self.shifted_avg += (ms - self.shifted_avg >> AVG_SHIFT)
+            # (ie; divided by alpha)
+            delta = ms - (self.shifted_avg >> AVG_SHIFT)
+            self.shifted_avg += delta
+            if self.shifted_avg <= 0:
+                self.shifted_avg = 1
+
+            # keep smoothed mean difference for variance of the
+            # average for calculation of estimates;
+            self.shifted_smd += abs(delta) - (self.shifted_smd >> SMD_SHIFT)
+            if self.shifted_smd <= 0:
+                self.shifted_smd = 1
+
+            #print("new avg", (self.shifted_avg >> AVG_SHIFT), "new smd", (self.shifted_smd >> SMD_SHIFT))
 
             # adjust balance for actual time; allow negative balance
             # (actual time larger than estimate)
-            self.balance_ms += est - ms
+            self.balance_ms += est_ms - ms
 
             if self.balance_ms > MAX_BALANCE_MS:
                 self.balance_ms = MAX_BALANCE_MS
 
+        est_ms = self.est_ms()
+
         # use avg instead of request because that's what's going
         # to be tested against when the new request comes in.
-        balance = self.pending_balance_ms(now, share)
-        avg = self.avg_ms()
-        if balance >= avg:
+        balance = self.pending_balance_ms(now, share, est_ms)
+        if balance >= est_ms:
             # XXX return number of requests that could be sent?
             # int(balance/avg)??
             return 0
-        # here with avg > balance; need to wait
-        active = min(1, self.token_active + len(self.session_active_eps))
+
+        # here with est_ms > balance; need to wait
+
         # divide user share among number of clients this user has active:
+        active = max(1, self.token_active + len(self.session_active_eps))
         share /= active
-        return (avg - balance) / share # XXX return as negative int??
+        if active > 1:
+            print("******* active", active)
+        return (est_ms - balance) / share # XXX return as negative int??
 
     def allow_parallel(self, req: CheckReq) -> bool:
         if req.session:         # session auth
@@ -194,6 +233,12 @@ class User:
                 return len(self.session_active_eps) == 0
         else:
             # here before new request included as active
+
+            # if first response not yet seen (don't have a real est
+            # request time), refuse additional requests.
+            if self.token_active and self.new:
+                return False
+
             return self.token_active < MAX_PARALLEL_TOKEN
 
     def add_active(self, req: CheckReq) -> None:
@@ -209,29 +254,46 @@ class User:
             if self.token_active > 0:
                 self.token_active -= 1
 
-    def pending_balance_ms(self, now: float, ms_per_sec: float) -> int:
+    def pending_balance_ms(self, now: float, ms_per_sec: float, est: int) -> int:
         """
-        return the user's current effective balance,
-        including credit for time since last payday
+        return the user's new effective balance, including credit for time
+        since last payday.
         """
         since = now - self.last_credit
         credit = int(ms_per_sec * since + 0.5)
-        return min(self.balance_ms + credit, 2*self.avg_ms())
 
-    def avg_ms(self) -> int:
+        # cap at 2x estimated duration of next request to avoid
+        # accumulating (and carrying) large balances.
+        return min(self.balance_ms + credit, est*2)
+
+    def est_ms(self) -> int:
         """
-        return user average in ms
+        return estimate of next request duration adding 4x the smoothed
+        mean difference (variance) to the smoothed average.
+
+        This is the algorithm implemented in BSD "net2" (By Van
+        Jacobson?) and later for the TCP retransmission timeout.
         """
-        return self.shifted_avg >> AVG_SHIFT
+        avg = (self.shifted_avg >> AVG_SHIFT)
+        smd = (self.shifted_smd >> SMD_SHIFT)
+        est = avg + 4*smd
+        #print("avg", avg, "smd", smd, "est", est)
+        return est
 
     def active(self, now: float) -> bool:
         """
-        return True if user is "active"
+        return True if user was recently active,
+        for fair_share calculation.
         """
         if self.new:
             return True
-        max_idle_sec = self.avg_ms() / 1000 * 2
-        return (now - self.used_at) <= max_idle_sec
+        if self.session_active_eps or self.token_active:
+            return True
+        # XXX keep smoothed abs delta and multiply it (and add)??
+        max_idle_sec = max(self.est_ms() / 1000, 60)
+        age = now - self.used_at
+        #print("age", age, "max_idle", max_idle_sec)
+        return age <= max_idle_sec
 
 class CheckRet(NamedTuple):
     user: User
@@ -267,9 +329,15 @@ class ThrottleServer:
             user.used_at = now      # keep alive
             ms_per_sec = self.fair_share_ms()
 
-        est = user.avg_ms()
+        est_ms = user.est_ms()
         if not user.allow_parallel(req):
-            delay = max(int(est // 1000), 1) # seconds
+            if user.new:
+                # here with a disallowed parallel request from a user
+                # whose first request has not completed.  avoid
+                # returning low fixed initial estimate.
+                delay = 60
+            else:
+                delay = max(int(est_ms / 1000 + 0.5), 1) # seconds
             writer.write(f"-WAIT {delay}\n".encode())
             if DEBUG_USERS:
                 loguser.info("%r WAIT %d (parallel)", user, delay)
@@ -279,13 +347,13 @@ class ThrottleServer:
 
         # generate new credit based on CURRENT fair share and last
         # pay day (don't update balance unless request allowed to proceed).
-        new_balance = user.pending_balance_ms(now, ms_per_sec)
-        loguser.info("est %d new_bal %d", est, new_balance)
+        new_balance = user.pending_balance_ms(now, ms_per_sec, est_ms)
+        loguser.info("est_ms %d new_bal %d", est_ms, new_balance)
 
         # if new balance insufficient, estimate when (at current rate)
         # the user will have a large enough balance:
-        if est > new_balance:
-            wait_ms = est - new_balance
+        if est_ms > new_balance:
+            wait_ms = est_ms - new_balance
             delay = max(int(wait_ms / ms_per_sec + 0.5), 1) # seconds
             writer.write(f"-WAIT {delay}\n".encode())
             loguser.info("WAIT %d", delay)
@@ -296,11 +364,11 @@ class ThrottleServer:
         if DEBUG_USERS:
             loguser.debug("%r", user)
 
-        assert est <= user.balance_ms
+        assert est_ms <= user.balance_ms
         user.last_credit = now
 
         # subtract from balance now, in case parallel requests allowed
-        user.balance_ms -= est
+        user.balance_ms -= est_ms
         assert user.balance_ms >= 0
         if user.balance_ms > MAX_BALANCE_MS:
             user.balance_ms = MAX_BALANCE_MS
@@ -310,7 +378,7 @@ class ThrottleServer:
         writer.write(b"+OK\n")      # give affirmative response
         loguser.info("OK")
 
-        return CheckRet(user=user, est=est)
+        return CheckRet(user=user, est=est_ms)
 
     def expire_users(self, max_age: int) -> None:
         """
@@ -318,7 +386,7 @@ class ThrottleServer:
         """
         expired = []
         now = time.monotonic()
-        oldest = now - max_age
+        oldest = now - max_age  # oldest used at to keep
 
         for uid, user in self.users.items():
             if user.used_at < oldest:
@@ -326,7 +394,6 @@ class ThrottleServer:
         for uid in expired:
             logger.info("expiring %s", uid)
             self.users.pop(uid)
-
 
     def fair_share_ms(self) -> float:
         """
@@ -336,7 +403,6 @@ class ThrottleServer:
         nusers = 0
         now = time.monotonic()
         for user in self.users.values():
-            # XXX keep smoothed delta and add, rather than doubling??
             if user.active(now):
                 nusers += 1
         if nusers == 0:
@@ -428,8 +494,7 @@ class ThrottleServer:
                 writer.write(b"-HUH?\n")
                 return True
 
-            if DEBUG_USERS:
-                loguser.debug("%s %r", cmd_str, ck.user)
+            loguser.debug("%s %r", cmd_str, ck.user)
 
             ms_str = cmd_str[5:]
             if not ms_str.isdigit():
@@ -438,12 +503,12 @@ class ThrottleServer:
                 return True
 
             ms = int(cmd_str[5:])
+            # get delay for next request, to include in response headers
             delay = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
-            delay_ms = int(delay*1000 + 0.999)
-            if delay_ms == 0:
+            if delay == 0:
                 writer.write(b"+OK\n") # give affirmative response
             else:
-                writer.write(f"-WAIT {delay_ms}\n".encode())
+                writer.write(f"-WAIT {delay}\n".encode())
             if DEBUG_USERS:
                 loguser.debug("AFTER %r delay %d", ck.user, delay)
             else:
