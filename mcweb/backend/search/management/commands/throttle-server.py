@@ -83,7 +83,7 @@ logger = logging.getLogger(__name__)
 
 DEBUG_USERS = False
 
-INITIAL_BALANCE_SEC = 10     # seconds of fair share for new API users
+INITIAL_SHARE_SEC = 10     # seconds of fair share for new API users
 INITIAL_AVERAGE_MS = 2000    # is value ever used (when .new set)????
 
 # this determines lockout time due to bad simultaneous request accounting
@@ -145,14 +145,13 @@ class User:
     encapsulate all policy and operations on per-user state
     """
     id: str
-    now: float = 0.0        # current monotonic time
-    used_at: float = 0.0
+    used_at: float
+    last_credit: float    # now at last addition to balance
 
     # User's balance of accumulated request time credit, accumulated
     # at a rate of "fair_share" ms per second since `last_credit` time.
     # "Deficit Round Robin" calls this "Defecit Count"
     balance_ms: int = 0
-    last_credit: float = 0.0 # time.monotonic of last addition to balance
 
     shifted_avg: int = 0    # exp avg ms of actual times << AVG_SHIFT
     shifted_smd: int = 0    # smoothed mean difference << SMD_SHIFT
@@ -175,10 +174,11 @@ class User:
         user needs to wait before a new request will be serviced for
         inclusion in an HTTP header.
         """
-        self.used_at = self.now = time.monotonic()
+        now = time.monotonic()
+        self.used_at = now
         if self.new:
             self.shifted_avg = ms << AVG_SHIFT
-            self.shifted_smd = 0
+            self.shifted_smd = (ms//2) << SMD_SHIFT # RFC6298
             self.new = False
         else:
             # exponential average [beta = 1 - alpha]:
@@ -210,7 +210,7 @@ class User:
         # to send another request immediately
         # to be tested against when the new request comes in.
         est_ms = self.est_ms()
-        balance = self.pending_balance_ms(share, est_ms)
+        balance = self.pending_balance_ms(now, share, est_ms)
         if balance >= est_ms:
             # XXX return number of requests that could be sent?
             # int(balance/avg)??
@@ -258,30 +258,35 @@ class User:
             if self.token_active > 0:
                 self.token_active -= 1
 
-    def pending_balance_ms(self, ms_per_sec: float, est: int) -> int:
+    def pending_balance_ms(self, now: float, ms_per_sec: float, est: int) -> int:
         """
         return the user's new effective balance, including credit for time
         since last payday (does not update User).
         """
-        since = self.now - self.last_credit
+        since = now - self.last_credit
         credit = int(ms_per_sec * since + 0.5)
-        return self.limit_balance(self.balance_ms + credit)
+        val = self.limit_balance(self.balance_ms + credit)
+        if val < 0:
+            print(now, self.last_credit, since, self.balance_ms, credit)
+            breakpoint()
+        return val
 
     def est_ms(self) -> int:
         """
-        return estimate of next request duration adding 4x the smoothed
+        return estimate of next request duration adding 2x the smoothed
         mean difference (variance) to the smoothed average.
 
-        This is the algorithm implemented in BSD "net2" (By Van
-        Jacobson?) and later for the TCP retransmission timeout.
+        This is the algorithm implemented in Berkeley UNIX in 1988
+        by Van Jacobson https://dl.acm.org/doi/10.1145/52325.52356
+        for TCP retransmission timeouts.
         """
-        avg = (self.shifted_avg >> AVG_SHIFT)
-        smd = (self.shifted_smd >> SMD_SHIFT)
-        est = avg + 4*smd
+        avg = self.shifted_avg >> AVG_SHIFT
+        smd = self.shifted_smd >> SMD_SHIFT
+        est = avg + max(4*smd, 1)
         #print("avg", avg, "smd", smd, "est", est)
         return est
 
-    def active(self) -> bool:
+    def active(self, now: float) -> bool:
         """
         return True if user was recently active,
         for fair_share calculation.
@@ -291,7 +296,7 @@ class User:
         if self.session_active_eps or self.token_active:
             return True
         max_idle_sec = max(self.est_ms() / 1000, 60)
-        age = self.now - self.used_at
+        age = now - self.used_at
         #print("age", age, "max_idle", max_idle_sec)
         return age <= max_idle_sec
 
@@ -304,6 +309,7 @@ class ThrottleServer:
         self.users: dict[str, User] = {}
         self.query_sec_per_second = query_sec_per_second
         self.id = 0
+        self.now = 0.0
 
     def handle_check(self,
                      loguser: PrefixAdapter,
@@ -319,7 +325,7 @@ class ThrottleServer:
             fair_share_ms = self.fair_share_ms() # after user created!!
             # set initial balance and request average to allow one request
             # to be sent immediately
-            user.balance_ms = int(fair_share_ms * INITIAL_BALANCE_SEC + 0.5)
+            user.balance_ms = int(fair_share_ms * INITIAL_SHARE_SEC + 0.5)
             est = user.balance_ms - 1
             # will be replaced on first response because "new" is set,
             # but will be used for est WAIT response (below) until
@@ -347,7 +353,7 @@ class ThrottleServer:
 
         # generate new credit based on CURRENT fair share and last
         # pay day (don't update balance unless request allowed to proceed).
-        new_balance = user.pending_balance_ms(fair_share_ms, est_ms)
+        new_balance = user.pending_balance_ms(self.now, fair_share_ms, est_ms)
         loguser.info("est_ms %d new_bal %d", est_ms, new_balance)
 
         # if new balance insufficient, estimate when (at current rate)
@@ -389,7 +395,7 @@ class ThrottleServer:
         oldest = self.now - max_age  # oldest used at to keep
 
         for uid, user in self.users.items():
-            if not user.active() and user.used_at < oldest:
+            if not user.active(self.now) and user.used_at < oldest:
                 expired.append(uid) # can't delete while iterating!
         for uid in expired:
             logger.info("expiring %s", uid)
@@ -401,8 +407,9 @@ class ThrottleServer:
         in milliseconds per second.
         """
         nusers = 0
+        self.now = time.monotonic()
         for user in self.users.values():
-            if user.active():
+            if user.active(self.now):
                 nusers += 1
         if nusers == 0:
             nusers = 1
@@ -410,7 +417,7 @@ class ThrottleServer:
         # get ms/second/user
         ms = constance.config.THROTTLE_SERVER_MULTIPLIER * 1000 / nusers
 
-        logger.debug("%d users, fair share = %.1f ms/sec/user", nusers, ms)
+        logger.info("%d users, fair share = %.1f ms/sec/user", nusers, ms)
         return ms
 
     async def handler(self,
