@@ -1,4 +1,4 @@
-# XXX add MULT / DUMP commands
+# XXX add  MULT (set BALANCE_SEC) / DUMP commands
 # XXX return delay before next request would be accepted on success
 #     (to include in a header for api-client to look at/for)?
 
@@ -63,6 +63,7 @@ requests (as attempts at "parallel" execution)
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -71,6 +72,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple, TypeAlias
 
 # PyPI:
+import constance
 from django.core.management.base import BaseCommand
 from pydantic import BaseModel, ValidationError
 
@@ -81,8 +83,8 @@ logger = logging.getLogger(__name__)
 
 DEBUG_USERS = False
 
-INITIAL_BALANCE_SEC = 10     # seconds of fair share to give new users
-INITIAL_AVERAGE_MS = 2000
+INITIAL_BALANCE_SEC = 10     # seconds of fair share for new API users
+INITIAL_AVERAGE_MS = 2000    # is value ever used (when .new set)????
 
 # this determines lockout time due to bad simultaneous request accounting
 # must not be smaller than PROVIDERS_TIMEOUT:
@@ -143,6 +145,7 @@ class User:
     encapsulate all policy and operations on per-user state
     """
     id: str
+    now: float = 0.0        # current monotonic time
     used_at: float = 0.0
 
     # User's balance of accumulated request time credit, accumulated
@@ -162,13 +165,17 @@ class User:
     # Have sent a first query to ES, but have not yet seen a response;
     new: bool = True
 
+    def limit_balance(self, ms: int) -> int:
+        limit = MAX_BALANCE_MS  # use 2*self.est_ms()??
+        return min(ms, limit)
+
     def handle_time(self, est_ms: int, ms: int, req: CheckReq, share: float) -> float:
         """
         Here with actual query duration; update averages, returns seconds
         user needs to wait before a new request will be serviced for
         inclusion in an HTTP header.
         """
-        self.used_at = now = time.monotonic()
+        self.used_at = self.now = time.monotonic()
         if self.new:
             self.shifted_avg = ms << AVG_SHIFT
             self.shifted_smd = 0
@@ -197,16 +204,13 @@ class User:
 
             # adjust balance for actual time; allow negative balance
             # (actual time larger than estimate)
-            self.balance_ms += est_ms - ms
+            self.balance_ms = self.limit_balance(self.balance_ms + est_ms - ms)
 
-            if self.balance_ms > MAX_BALANCE_MS:
-                self.balance_ms = MAX_BALANCE_MS
-
-        est_ms = self.est_ms()
-
-        # use avg instead of request because that's what's going
+        # Determine whether to include header to tell client
+        # to send another request immediately
         # to be tested against when the new request comes in.
-        balance = self.pending_balance_ms(now, share, est_ms)
+        est_ms = self.est_ms()
+        balance = self.pending_balance_ms(share, est_ms)
         if balance >= est_ms:
             # XXX return number of requests that could be sent?
             # int(balance/avg)??
@@ -254,17 +258,14 @@ class User:
             if self.token_active > 0:
                 self.token_active -= 1
 
-    def pending_balance_ms(self, now: float, ms_per_sec: float, est: int) -> int:
+    def pending_balance_ms(self, ms_per_sec: float, est: int) -> int:
         """
         return the user's new effective balance, including credit for time
-        since last payday.
+        since last payday (does not update User).
         """
-        since = now - self.last_credit
+        since = self.now - self.last_credit
         credit = int(ms_per_sec * since + 0.5)
-
-        # cap at 2x estimated duration of next request to avoid
-        # accumulating (and carrying) large balances.
-        return min(self.balance_ms + credit, est*2)
+        return self.limit_balance(self.balance_ms + credit)
 
     def est_ms(self) -> int:
         """
@@ -280,7 +281,7 @@ class User:
         #print("avg", avg, "smd", smd, "est", est)
         return est
 
-    def active(self, now: float) -> bool:
+    def active(self) -> bool:
         """
         return True if user was recently active,
         for fair_share calculation.
@@ -289,9 +290,8 @@ class User:
             return True
         if self.session_active_eps or self.token_active:
             return True
-        # XXX keep smoothed abs delta and multiply it (and add)??
         max_idle_sec = max(self.est_ms() / 1000, 60)
-        age = now - self.used_at
+        age = self.now - self.used_at
         #print("age", age, "max_idle", max_idle_sec)
         return age <= max_idle_sec
 
@@ -309,25 +309,25 @@ class ThrottleServer:
                      loguser: PrefixAdapter,
                      writer: asyncio.StreamWriter,
                      req: CheckReq) -> CheckRet | None:
-        now = time.monotonic()
+        self.now = time.monotonic()
         ep = req.ep
         session = req.session
 
         user = self.users.get(req.uid, None)
         if not user:            # new user
-            self.users[req.uid] = user = User(id=req.uid, used_at=now, last_credit=now)
-            ms_per_sec = self.fair_share_ms() # after user created!!
+            self.users[req.uid] = user = User(id=req.uid, used_at=self.now, last_credit=self.now)
+            fair_share_ms = self.fair_share_ms() # after user created!!
             # set initial balance and request average to allow one request
             # to be sent immediately
-            user.balance_ms = int(ms_per_sec * INITIAL_BALANCE_SEC + 0.5)
+            user.balance_ms = int(fair_share_ms * INITIAL_BALANCE_SEC + 0.5)
             est = user.balance_ms - 1
             # will be replaced on first response because "new" is set,
             # but will be used for est WAIT response (below) until
             # response comes in.
             user.shifted_avg = INITIAL_AVERAGE_MS << AVG_SHIFT
         else:
-            user.used_at = now      # keep alive
-            ms_per_sec = self.fair_share_ms()
+            user.used_at = self.now      # keep alive
+            fair_share_ms = self.fair_share_ms()
 
         est_ms = user.est_ms()
         if not user.allow_parallel(req):
@@ -347,14 +347,14 @@ class ThrottleServer:
 
         # generate new credit based on CURRENT fair share and last
         # pay day (don't update balance unless request allowed to proceed).
-        new_balance = user.pending_balance_ms(now, ms_per_sec, est_ms)
+        new_balance = user.pending_balance_ms(fair_share_ms, est_ms)
         loguser.info("est_ms %d new_bal %d", est_ms, new_balance)
 
         # if new balance insufficient, estimate when (at current rate)
         # the user will have a large enough balance:
         if est_ms > new_balance:
             wait_ms = est_ms - new_balance
-            delay = max(int(wait_ms / ms_per_sec + 0.5), 1) # seconds
+            delay = max(int(wait_ms / fair_share_ms + 0.5), 1) # seconds
             writer.write(f"-WAIT {delay}\n".encode())
             loguser.info("WAIT %d", delay)
             return None
@@ -365,7 +365,7 @@ class ThrottleServer:
             loguser.debug("%r", user)
 
         assert est_ms <= user.balance_ms
-        user.last_credit = now
+        user.last_credit = self.now
 
         # subtract from balance now, in case parallel requests allowed
         user.balance_ms -= est_ms
@@ -385,11 +385,11 @@ class ThrottleServer:
         here once a period from background task
         """
         expired = []
-        now = time.monotonic()
-        oldest = now - max_age  # oldest used at to keep
+        self.now = time.monotonic()
+        oldest = self.now - max_age  # oldest used at to keep
 
         for uid, user in self.users.items():
-            if user.used_at < oldest:
+            if not user.active() and user.used_at < oldest:
                 expired.append(uid) # can't delete while iterating!
         for uid in expired:
             logger.info("expiring %s", uid)
@@ -401,15 +401,16 @@ class ThrottleServer:
         in milliseconds per second.
         """
         nusers = 0
-        now = time.monotonic()
         for user in self.users.values():
-            if user.active(now):
+            if user.active():
                 nusers += 1
         if nusers == 0:
             nusers = 1
-        ms = self.query_sec_per_second * 1000 / nusers # get ms/second/user
 
-        logger.debug("%d users, fair share = %.1f ms/sec", nusers, ms)
+        # get ms/second/user
+        ms = constance.config.THROTTLE_SERVER_MULTIPLIER * 1000 / nusers
+
+        logger.debug("%d users, fair share = %.1f ms/sec/user", nusers, ms)
         return ms
 
     async def handler(self,
@@ -435,10 +436,12 @@ class ThrottleServer:
         finally:
             if normal_close:
                 logaddr.debug("closing")
-                writer.close()
+                with contextlib.suppress(BrokenPipeError):
+                    writer.close()
             else:
                 logaddr.warning("aborting")
-                writer.transport.abort() # ReSeT the connection, discard data
+                with contextlib.suppress(BrokenPipeError):
+                    writer.transport.abort() # ReSeT the connection, discard data
             await writer.wait_closed()
             logaddr.info("closed")
 
@@ -506,7 +509,7 @@ class ThrottleServer:
             # get delay for next request, to include in response headers
             delay = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
             if delay == 0:
-                writer.write(b"+OK\n") # give affirmative response
+                writer.write(b"+NEXT 1\n") # give affirmative response
             else:
                 writer.write(f"-WAIT {delay}\n".encode())
             if DEBUG_USERS:

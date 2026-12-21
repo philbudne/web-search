@@ -181,7 +181,7 @@ def exec_throttle(func):
     """
     def _handler(request):
         sock: None | socket.socket = None
-        if not request.user.is_staff and request.path.startswith("/api/search/") and THROTTLE_SERVER_ADDR:
+        if request.path.startswith("/api/search/") and THROTTLE_SERVER_ADDR:
             ep = request.path.split("/")[3]
             try:
                 if isinstance(THROTTLE_SERVER_ADDR, str):
@@ -190,45 +190,49 @@ def exec_throttle(func):
                     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 sock.settimeout(0.05)
                 sock.connect(THROTTLE_SERVER_ADDR)
+                has_session = isinstance(request.successful_authenticator, SessionAuthentication)
                 req = {             # XXX CheckReq
                     "uid": request.user.email,
                     "ep": ep,
-                    "session": isinstance(request.successful_authenticator, SessionAuthentication)
+                    "session": has_session,
                 }
                 rstr = json.dumps(req)
                 sock.send(f"CHCK {rstr}\n".encode())
                 resp = sock.recv(1024).strip().decode()
-                # ignore response for now!
-                print("exec_throttle", rstr, ">>>>>", resp, resp[0])
-                if resp[0] != "+":
-                    with contextlib.suppress(Exception):
+                print("exec_throttle", rstr, ">>>>>", resp)
+                # only enforce for non-staff users
+                if not request.user.is_staff and resp[0] != "+":
+                    with contextlib.suppress(BrokenPipeError):
                         sock.close()
                     if resp.startswith("-WAIT "):
                         after = int(resp[5:])
                     else:
                         after = 0
                     return rate_exceeded(request, after)
-
-                t0 = time.monotonic()
-            except:
+            except Exception as e:       # XXX give list!!!
+                logger.exception("CHCK") # TEMP
                 if sock:
-                    with contextlib.suppress(Exception):
+                    # XXX log warning, once?
+                    with contextlib.suppress(BrokenPipeError):
                         sock.close()
                     sock = None
 
         try:
+            t0 = time.monotonic()
             response = func(request)
+            # XXX send for request timeout,
+            # but not for other errors (would lower estimage)
             if sock and response.status_code == 200:
                 ms = max(int((time.monotonic() - t0)*1000+0.5), 1)
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(BrokenPipeError):
                     sock.send(f"TIME {ms}\n".encode()) # on success
-                # wait for throttle server response, use to add
-                # X-RateLimit-Reset: sec (if wait needed) or
-                # X-RateLimit-Limit: 1 (if OK to send now)
-                # headers to response??
+                    resp = sock.recv(1024).strip().decode()
+                    print(f"TIME {ms} >>>>>>> {resp}")
+                    # add X-RateLimit-Limit/Remaining/Reset
+                    # headers to response??
         finally:
             if sock:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(BrokenPipeError):
                     sock.close()
 
         return response
