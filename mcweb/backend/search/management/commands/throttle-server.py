@@ -139,6 +139,10 @@ class CheckReq(BaseModel):  # CHCK request JSON data
     ep: str               # search endpoint name (from URL)
     session: bool         # session vs token auth
 
+class TimeRet(NamedTuple):
+    avail: int
+    wait: int
+
 @dataclass                      # gives default init/repr
 class User:
     """
@@ -165,10 +169,17 @@ class User:
     new: bool = True
 
     def limit_balance(self, ms: int) -> int:
-        limit = MAX_BALANCE_MS  # use 2*self.est_ms()??
-        return min(ms, limit)
+        """
+        prevent massive balances from sporadic querying on the theory that
+        past idle cycles can't be saved, and we can only divide up
+        time that has yet to pass.
 
-    def handle_time(self, est_ms: int, ms: int, req: CheckReq, share: float) -> float:
+        a balance of est_ms() is always enough so that the next query
+        will be accepted and run without delay.
+        """
+        return min(ms, 2 * self.est_ms())
+
+    def handle_time(self, est_ms: int, ms: int, req: CheckReq, share: float) -> TimeRet:
         """
         Here with actual query duration; update averages, returns seconds
         user needs to wait before a new request will be serviced for
@@ -206,24 +217,34 @@ class User:
             # (actual time larger than estimate)
             self.balance_ms = self.limit_balance(self.balance_ms + est_ms - ms)
 
-        # Determine whether to include header to tell client
-        # to send another request immediately
-        # to be tested against when the new request comes in.
         est_ms = self.est_ms()
-        balance = self.pending_balance_ms(now, share, est_ms)
-        if balance >= est_ms:
-            # XXX return number of requests that could be sent?
-            # int(balance/avg)??
-            return 0
+        balance = orig_balance = self.pending_balance_ms(now, share, est_ms)
+        if balance > 0 and balance >= est_ms:
+            # enough balance to send at least one:
+            avail = int(balance / est_ms)  # not rounded up!
 
-        # here with est_ms > balance; need to wait
+            # balance needed to send one after that:
+            # (could subtract off balance-avail*est_ms?)
+            remaining_balance = balance - avail*est_ms
+        else:
+            # here with est_ms > balance; need to wait
+            avail = 0
+
+            remaining_balance = balance
+
+        # time in ms before more can be sent:
+        refill_ms = est_ms - remaining_balance
 
         # divide user share among number of clients this user has active:
         active = max(1, self.token_active + len(self.session_active_eps))
         share /= active
-        if active > 1:
-            print("******* active", active)
-        return (est_ms - balance) / share # XXX return as negative int??
+        wait = max(1, int(refill_ms / share + 0.5))  # seconds
+        logger.debug("obal %d est %d rem_bal %d refill_ms %d active %d share %.1f wait %d",
+                     orig_balance, est_ms, remaining_balance, refill_ms, active, share, wait)
+
+        ret = TimeRet(avail=avail, wait=wait)
+        logger.debug("handle_time %d %r", ms, ret)
+        return ret
 
     def allow_parallel(self, req: CheckReq) -> bool:
         if req.session:         # session auth
@@ -265,20 +286,16 @@ class User:
         """
         since = now - self.last_credit
         credit = int(ms_per_sec * since + 0.5)
-        val = self.limit_balance(self.balance_ms + credit)
-        if val < 0:
-            print(now, self.last_credit, since, self.balance_ms, credit)
-            breakpoint()
-        return val
+        return self.limit_balance(self.balance_ms + credit)
 
     def est_ms(self) -> int:
         """
-        return estimate of next request duration adding 2x the smoothed
+        return estimate of next request duration adding 4x the smoothed
         mean difference (variance) to the smoothed average.
 
         This is the algorithm implemented in Berkeley UNIX in 1988
-        by Van Jacobson https://dl.acm.org/doi/10.1145/52325.52356
-        for TCP retransmission timeouts.
+        by Van Jacobson for TCP retransmission timeout calculation.
+        https://dl.acm.org/doi/10.1145/52325.52356
         """
         avg = self.shifted_avg >> AVG_SHIFT
         smd = self.shifted_smd >> SMD_SHIFT
@@ -305,9 +322,9 @@ class CheckRet(NamedTuple):
     est: int
 
 class ThrottleServer:
-    def __init__(self, query_sec_per_second: float) -> None:
+    def __init__(self, fake_users: int = 0) -> None:
         self.users: dict[str, User] = {}
-        self.query_sec_per_second = query_sec_per_second
+        self.fake_users = fake_users
         self.id = 0
         self.now = 0.0
 
@@ -315,6 +332,9 @@ class ThrottleServer:
                      loguser: PrefixAdapter,
                      writer: asyncio.StreamWriter,
                      req: CheckReq) -> CheckRet | None:
+        """
+        handle CHCK command
+        """
         self.now = time.monotonic()
         ep = req.ep
         session = req.session
@@ -406,7 +426,7 @@ class ThrottleServer:
         Return the rate at which users accumulate balance
         in milliseconds per second.
         """
-        nusers = 0
+        nusers = self.fake_users
         self.now = time.monotonic()
         for user in self.users.values():
             if user.active(self.now):
@@ -436,10 +456,12 @@ class ThrottleServer:
         logaddr.debug("new connection")
         normal_close = True
         try:
+            # XXX maybe create entry in a self.conns dict indexed by addr
+            # (of Connection objects? move command handling?? pop in "finally")
+            #   for dump by a (CONN?) command?
             normal_close = await self.handle_request(logaddr, reader, writer)
         except:
             normal_close = False
-            raise
         finally:
             if normal_close:
                 logaddr.debug("closing")
@@ -448,8 +470,12 @@ class ThrottleServer:
             else:
                 logaddr.warning("aborting")
                 with contextlib.suppress(BrokenPipeError):
-                    writer.transport.abort() # ReSeT the connection, discard data
-            await writer.wait_closed()
+                    # ReSeT the connection, discard data
+                    writer.transport.abort()
+            try:
+                await writer.wait_closed()
+            except BrokenPipeError: # suppress not working???
+                pass
             logaddr.info("closed")
 
     async def handle_request(self,
@@ -514,15 +540,17 @@ class ThrottleServer:
 
             ms = int(cmd_str[5:])
             # get delay for next request, to include in response headers
-            delay = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
-            if delay == 0:
-                writer.write(b"+NEXT 1\n") # give affirmative response
+            hret = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
+            if hret.avail > 0:
+                # give affirmative response with number requests that
+                # can currently be sent:
+                writer.write(f"+NEXT {hret.avail} {hret.wait}\n".encode())
             else:
-                writer.write(f"-WAIT {delay}\n".encode())
+                writer.write(f"-WAIT {hret.wait}\n".encode())
             if DEBUG_USERS:
-                loguser.debug("AFTER %r delay %d", ck.user, delay)
+                loguser.debug("AFTER %r hret %r", ck.user, hret)
             else:
-                loguser.debug("AFTER delay %d", delay)
+                loguser.debug("AFTER hret %r", hret)
             return True             # normal close
         except ConnectionResetError:
             loguser.warning("connection reset")
@@ -569,9 +597,10 @@ class Command(BaseCommand):
     help = 'Run exec-throttle server'
 
     def add_arguments(self, parser):
-        parser.add_argument("--query-sec", type=float, default=THROTTLE_SERVER_SEC,
-                            help=f"Query seconds per second (default: {THROTTLE_SERVER_SEC})")
+        default_fake_users = 0
+        parser.add_argument("--fake-users", type=int, default=default_fake_users,
+                            help=f"Number of fake users for testing (default: {default_fake_users})")
 
     def handle(self, *args, **options):
-        tserver = ThrottleServer(options["query_sec"])
+        tserver = ThrottleServer(options["fake_users"])
         asyncio.run(tserver.listener(THROTTLE_SERVER_ADDR))

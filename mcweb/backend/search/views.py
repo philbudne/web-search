@@ -178,6 +178,11 @@ def exec_throttle(func):
     limiting concurrent requests ALSO requires accurate bookkeeping,
     the server implements that as well!!
 
+    NOTE! Throttle server uses a connection once, and depends on
+    either a TIME command or EOF to indicate the request has
+    completed; dangling connections could leave a user unable to issue
+    requests due to the appearance of trying to run requests in
+    parallel.
     """
     def _handler(request):
         sock: None | socket.socket = None
@@ -188,7 +193,7 @@ def exec_throttle(func):
                     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 else:
                     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                sock.settimeout(0.05)
+                sock.settimeout(0.5)
                 sock.connect(THROTTLE_SERVER_ADDR)
                 has_session = isinstance(request.successful_authenticator, SessionAuthentication)
                 req = {             # XXX CheckReq
@@ -199,7 +204,7 @@ def exec_throttle(func):
                 rstr = json.dumps(req)
                 sock.send(f"CHCK {rstr}\n".encode())
                 resp = sock.recv(1024).strip().decode()
-                print("exec_throttle", rstr, ">>>>>", resp)
+                logging.debug("exec_throttle %s >> %s", rstr, resp)
                 # only enforce for non-staff users
                 if not request.user.is_staff and resp[0] != "+":
                     with contextlib.suppress(BrokenPipeError):
@@ -207,10 +212,14 @@ def exec_throttle(func):
                     if resp.startswith("-WAIT "):
                         after = int(resp[5:])
                     else:
-                        after = 0
+                        after = 0  # no Retry-After sent
                     return rate_exceeded(request, after)
             except Exception as e:       # XXX give list!!!
-                logger.exception("CHCK") # TEMP
+                # unix-domain socket: FileNotFoundError
+                # TCP: socket.gaierror, OSError
+                # read timeout: TimeoutError
+                # bad format: ValueError
+                logger.exception("throttle CHCK failed") # TEMP
                 if sock:
                     # XXX log warning, once?
                     with contextlib.suppress(BrokenPipeError):
@@ -224,12 +233,23 @@ def exec_throttle(func):
             # but not for other errors (would lower estimage)
             if sock and response.status_code == 200:
                 ms = max(int((time.monotonic() - t0)*1000+0.5), 1)
-                with contextlib.suppress(BrokenPipeError):
+                with contextlib.suppress(BrokenPipeError, ValueError, TimeoutError):
                     sock.send(f"TIME {ms}\n".encode()) # on success
                     resp = sock.recv(1024).strip().decode()
-                    print(f"TIME {ms} >>>>>>> {resp}")
-                    # add X-RateLimit-Limit/Remaining/Reset
-                    # headers to response??
+                    logging.debug(f"TIME %d >> %s", ms, resp)
+                    limit = wait = remaining = ""
+                    if resp.startswith("+NEXT"):
+                        limit, wait = resp[6:].split()
+                        remaining = limit
+                    elif resp.startswith("-WAIT "):
+                        limit = "1"
+                        remaining = "0"
+                        wait = resp[6:]
+
+                    if limit and remaining and wait:
+                        response.headers["X-RateLimit-Limit"] = limit
+                        response.headers["X-RateLimit-Remaining"] = remaining
+                        response.headers["X-RateLimit-Reset"] = wait
         finally:
             if sock:
                 with contextlib.suppress(BrokenPipeError):
