@@ -11,6 +11,7 @@ import socket                   # throttle-server
 import time
 
 # PyPI
+import constance
 import requests
 from django.contrib.auth.decorators import login_required
 from django.http import HttpResponseBadRequest, HttpResponseForbidden, HttpResponse, HttpRequest
@@ -168,6 +169,9 @@ def handle_429(func):
             return rate_exceeded(request, 0)
     return _handler
 
+def throttle_server_enabled() -> bool:
+    return constance.config.THROTTLE_SERVER_SEC > 0
+
 def exec_throttle(func):
     """
     EXPERIMENTAL!!!
@@ -183,10 +187,14 @@ def exec_throttle(func):
     completed; dangling connections could leave a user unable to issue
     requests due to the appearance of trying to run requests in
     parallel.
+
+    Server could almost certainly be replaced by lua code run in redis,
+    BUT didn't want to be doing it in a new language, in an environment
+    where debugging is hard!!!
     """
     def _handler(request):
         sock: None | socket.socket = None
-        if request.path.startswith("/api/search/") and THROTTLE_SERVER_ADDR:
+        if THROTTLE_SERVER_ADDR and thottle_server_enabled():
             ep = request.path.split("/")[3]
             try:
                 if isinstance(THROTTLE_SERVER_ADDR, str):
@@ -206,6 +214,7 @@ def exec_throttle(func):
                 resp = sock.recv(1024).strip().decode()
                 logging.debug("exec_throttle %s >> %s", rstr, resp)
                 # only enforce for non-staff users
+                # but want fair share to reflect staff users!
                 if not request.user.is_staff and resp[0] != "+":
                     with contextlib.suppress(BrokenPipeError):
                         sock.close()
@@ -229,14 +238,15 @@ def exec_throttle(func):
         try:
             t0 = time.monotonic()
             response = func(request)
-            # XXX send for request timeout,
-            # but not for other errors (would lower estimage)
+            # XXX would like to detect provider timeout, and charge user
+            # for that time.  Only time successes to keep timings meaningful.
             if sock and response.status_code == 200:
                 ms = max(int((time.monotonic() - t0)*1000+0.5), 1)
                 with contextlib.suppress(BrokenPipeError, ValueError, TimeoutError):
                     sock.send(f"TIME {ms}\n".encode()) # on success
                     resp = sock.recv(1024).strip().decode()
                     logging.debug(f"TIME %d >> %s", ms, resp)
+                    # see https://github.com/Olaverse-Labs/smartratelimit/discussions/10
                     limit = wait = remaining = ""
                     if resp.startswith("+NEXT"):
                         limit, wait = resp[6:].split()
@@ -804,5 +814,6 @@ def api_params(request):
     params = {
         "api-python-client": API_PYTHON_CLIENT, # current/best client
         "query-rate": query_rate("", request),
+        "throttle-server-enabled": throttle_server_enabled(),
     }
     return json_response({"params": params})

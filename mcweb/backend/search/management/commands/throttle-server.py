@@ -175,7 +175,8 @@ class User:
         time that has yet to pass.
 
         a balance of est_ms() is always enough so that the next query
-        will be accepted and run without delay.
+        will be accepted and run without delay.  Allowing two, for
+        web-ui.
         """
         return min(ms, 2 * self.est_ms())
 
@@ -188,6 +189,7 @@ class User:
         now = time.monotonic()
         self.used_at = now
         if self.new:
+            # first response for new user:
             self.shifted_avg = ms << AVG_SHIFT
             self.shifted_smd = (ms//2) << SMD_SHIFT # RFC6298
             self.new = False
@@ -231,6 +233,8 @@ class User:
             avail = 0
 
             remaining_balance = balance
+
+        # see https://github.com/Olaverse-Labs/smartratelimit/discussions/10
 
         # time in ms before more can be sent:
         refill_ms = est_ms - remaining_balance
@@ -297,6 +301,9 @@ class User:
         by Van Jacobson for TCP retransmission timeout calculation.
         https://dl.acm.org/doi/10.1145/52325.52356
         """
+        if self.new:
+            logger.debug("est_ms on new user")
+
         avg = self.shifted_avg >> AVG_SHIFT
         smd = self.shifted_smd >> SMD_SHIFT
         est = avg + max(4*smd, 1)
