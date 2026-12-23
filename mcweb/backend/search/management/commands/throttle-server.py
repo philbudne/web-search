@@ -179,7 +179,7 @@ class User:
         """
         return min(ms, 2 * self.est_ms())
 
-    def handle_time(self, est_ms: int, ms: int, req: CheckReq, share: float) -> TimeRet:
+    def handle_time(self, loguser: PrefixAdapter, est_ms: int, ms: int, req: CheckReq, share: float) -> TimeRet:
         """
         Here with actual query duration; update averages, returns seconds
         user needs to wait before a new request will be serviced for
@@ -239,11 +239,11 @@ class User:
         active = max(1, self.token_active + len(self.session_active_eps))
         share /= active
         wait = max(1, int(refill_ms / share + 0.5))  # seconds
-        logger.debug("obal %d est %d rem_bal %d refill_ms %d active %d share %.1f wait %d",
+        loguser.debug("obal %d est %d rem_bal %d refill_ms %d active %d share %.1f wait %d",
                      orig_balance, est_ms, remaining_balance, refill_ms, active, share, wait)
 
         ret = TimeRet(avail=avail, wait=wait)
-        logger.debug("handle_time %d %r", ms, ret)
+        loguser.debug("handle_time %d %r", ms, ret)
         return ret
 
     def allow_parallel(self, req: CheckReq) -> bool:
@@ -540,7 +540,7 @@ class ThrottleServer:
 
             ms = int(cmd_str[5:])
             # get delay for next request, to include in response headers
-            hret = ck.user.handle_time(ck.est, ms, req, self.fair_share_ms())
+            hret = ck.user.handle_time(loguser, ck.est, ms, req, self.fair_share_ms())
             if hret.avail > 0:
                 # give affirmative response with number requests that
                 # can currently be sent:
