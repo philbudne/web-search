@@ -1,4 +1,5 @@
 import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';
+import { createRateLimitedBaseQuery } from './rateLimitedBaseQuery';
 import dayjs from 'dayjs';
 
 const TIMEOUT_CONST_MS = 5;
@@ -40,7 +41,7 @@ const combineResults = (results) => {
 
 export const searchApi = createApi({
   reducerPath: 'searchApi',
-  baseQuery: fetchBaseQuery({
+  baseQuery: createRateLimitedBaseQuery({  // phil: was fetchBaseQuery
     baseUrl: '/api/search/',
     prepareHeaders: (headers) => {
       // Django requires this for security (cross-site forgery protection) once logged in
