@@ -217,11 +217,10 @@ class User:
         est_ms = self.est_ms()
         balance = orig_balance = self.pending_balance_ms(now, share, est_ms)
         if balance > 0 and balance >= est_ms:
-            # enough balance to send at least one:
+            # here with enough balance to send at least one:
             avail = int(balance / est_ms)  # not rounded up!
 
-            # balance needed to send one after that:
-            # (could subtract off balance-avail*est_ms?)
+            # balance remaining after sending avail:
             remaining_balance = balance - avail*est_ms
         else:
             # here with est_ms > balance; need to wait
@@ -234,9 +233,11 @@ class User:
         # time in ms before more can be sent:
         refill_ms = est_ms - remaining_balance
 
-        # divide user share among number of clients this user has active:
+        # divide user share among number of clients active at this moment:
         active = max(1, self.token_active + len(self.session_active_eps))
         share /= active
+
+        # get time to wait after sending avail requests:
         wait = max(1, int(refill_ms / share + 0.5))  # seconds
         loguser.debug("obal %d est %d rem_bal %d refill_ms %d active %d share %.1f wait %d",
                      orig_balance, est_ms, remaining_balance, refill_ms, active, share, wait)
@@ -427,6 +428,10 @@ class ThrottleServer:
         """
         Return the rate at which users accumulate balance
         in milliseconds per second.
+
+        COULD give users weights, sum weights of active users, and get
+        user share by multiplying by my_share then dividing by
+        active_user_shares??
         """
         nusers = self.fake_users
         self.now = time.monotonic()
