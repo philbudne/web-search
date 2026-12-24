@@ -1,7 +1,3 @@
-# XXX add  MULT (set BALANCE_SEC) / DUMP commands
-# XXX return delay before next request would be accepted on success
-#     (to include in a header for api-client to look at/for)?
-
 """
 Management command to run a server for query execution time based
 throttling.  Goal is to ensure that each user doesn't get more than
@@ -77,8 +73,7 @@ from django.core.management.base import BaseCommand
 from pydantic import BaseModel, ValidationError
 
 # mcweb/
-from settings import THROTTLE_SERVER_ADDR, THROTTLE_SERVER_SEC, PROVIDERS_TIMEOUT
-
+from settings import THROTTLE_SERVER_ADDR, PROVIDERS_TIMEOUT
 logger = logging.getLogger(__name__)
 
 DEBUG_USERS = False
@@ -468,6 +463,7 @@ class ThrottleServer:
             #   for dump by a (CONN?) command?
             normal_close = await self.handle_request(logaddr, reader, writer)
         except:
+            logaddr.exception("handle_request")
             normal_close = False
         finally:
             if normal_close:
@@ -503,13 +499,28 @@ class ThrottleServer:
             return False
 
         cmd_str = cmd.strip().decode()
+        logaddr.debug("cmd: %s", cmd_str)
+
+        if cmd_str.startswith("FAKE"):
+            try:
+                # set fake user count for test/debug
+                # clears by default
+                self.fake_users = int(cmd_str[5:] or "0")
+                writer.write(b"+OK\n")
+            except ValueError:
+                writer.write(b"-HUH?\n")
+            return True         # send response
+
+        if cmd_str.startswith("DUMP"):
+            for u in self.users.values():
+                writer.write(f"{u!r}\n".encode())
+            return True
+
         if not cmd_str.startswith("CHCK "):
-            # XXX handle SHOW & MULT commands?
             logaddr.error("expected CHCK got %s", cmd_str)
             writer.write(b"-HUH?\n")
             return True         # normal close to let error thru
 
-        logaddr.debug("%s", cmd_str)
         try:
             req = CheckReq.model_validate(json.loads(cmd_str[5:]))
         except (ValidationError, ValueError) as e:

@@ -37,9 +37,9 @@ from settings import ALL_URLS_CSV_EMAIL_MAX, ALL_URLS_CSV_EMAIL_MIN, AVAILABLE_P
 # mcweb/util
 from util.cache import cache_by_kwargs, mc_providers_cacher
 from util.csvwriter import CSVWriterHelper
-from util.stats import api_stats
+from util.stats import api_stats, count
 from util.exceptions import HttpResponseUnprocessableEntity, UserValueError
-from util.ratelimit_callables import query_rate
+from util.ratelimit_callables import query_rate, high_rate_limit
 
 # mcweb/backend/search (local dir)
 from .utils import (
@@ -170,7 +170,25 @@ def handle_429(func):
     return _handler
 
 def throttle_server_enabled() -> bool:
-    return constance.config.THROTTLE_SERVER_SEC > 0
+    return (THROTTLE_SERVER_ADDR and
+            constance.config.THROTTLE_SERVER_MULTIPLIER > 0)
+
+# for test, temporarily enforce rates for staff!
+THROTTLE_STAFF = False
+def throttle_server_enforced(request) -> bool:
+    """
+    with old rate limit of 2/min only currently useful for non-staff
+    high-rate users.
+
+    This is used to notify clients they should NOT configure
+    a fixed rate limit.
+    """
+    return (throttle_server_enabled() and
+            not (THROTTLE_STAFF and request.user.is_staff) and
+            high_rate_limit(request.user))
+
+def exec_throttle_count(resp):
+    count(["api", "exec_throttle"], labels=[("resp", resp)])
 
 def exec_throttle(func):
     """
@@ -194,7 +212,7 @@ def exec_throttle(func):
     """
     def _handler(request):
         sock: None | socket.socket = None
-        if THROTTLE_SERVER_ADDR and thottle_server_enabled():
+        if throttle_server_enabled():
             ep = request.path.split("/")[3]
             try:
                 if isinstance(THROTTLE_SERVER_ADDR, str):
@@ -213,24 +231,24 @@ def exec_throttle(func):
                 sock.send(f"CHCK {rstr}\n".encode())
                 resp = sock.recv(1024).strip().decode()
                 logging.debug("exec_throttle %s >> %s", rstr, resp)
-                # only enforce for non-staff users
-                # but want fair share to reflect staff users!
-                if not request.user.is_staff and resp[0] != "+":
+                if throttle_server_enforced(request) and resp[0] != "+":
                     with contextlib.suppress(BrokenPipeError):
                         sock.close()
                     if resp.startswith("-WAIT "):
                         after = int(resp[5:])
                     else:
                         after = 0  # no Retry-After sent
+                    exec_throttle_count("block")
                     return rate_exceeded(request, after)
-            except Exception as e:       # XXX give list!!!
-                # unix-domain socket: FileNotFoundError
-                # TCP: socket.gaierror, OSError
-                # read timeout: TimeoutError
-                # bad format: ValueError
+            except (FileNotFoundError, socket.gaierror, OSError, TimeoutError) as e:
+                logger.warning("Throttle server error: %r", e)
+                if sock:
+                    with contextlib.suppress(BrokenPipeError):
+                        sock.close()
+                    sock = None
+            except:
                 logger.exception("throttle CHCK failed") # TEMP
                 if sock:
-                    # XXX log warning, once?
                     with contextlib.suppress(BrokenPipeError):
                         sock.close()
                     sock = None
@@ -245,18 +263,26 @@ def exec_throttle(func):
                 with contextlib.suppress(BrokenPipeError, ValueError, TimeoutError):
                     sock.send(f"TIME {ms}\n".encode()) # on success
                     resp = sock.recv(1024).strip().decode()
-                    logging.debug(f"TIME %d >> %s", ms, resp)
+                logging.debug(f"TIME %d >> %s", ms, resp)
+                if throttle_server_enforced(request):
                     # see https://github.com/Olaverse-Labs/smartratelimit/discussions/10
                     limit = wait = remaining = ""
                     if resp.startswith("+NEXT"):
                         limit, wait = resp[6:].split()
                         remaining = limit
+                        exec_throttle_count("ok-next")
                     elif resp.startswith("-WAIT "):
                         limit = "1"
                         remaining = "0"
                         wait = resp[6:]
+                        exec_throttle_count("ok-wait")
+                    else:
+                        exec_throttle_count("ok-unk")
 
                     if limit and remaining and wait:
+                        # As of December 2026 looks like when standard RateLimit headers
+                        # are finalized, they WON'T be RateLimit-{Limit,Remaining,Reset},
+                        # so use the non-standard headers!
                         response.headers["X-RateLimit-Limit"] = limit
                         response.headers["X-RateLimit-Remaining"] = remaining
                         response.headers["X-RateLimit-Reset"] = wait
@@ -814,6 +840,6 @@ def api_params(request):
     params = {
         "api-python-client": API_PYTHON_CLIENT, # current/best client
         "query-rate": query_rate("", request),
-        "throttle-server-enabled": throttle_server_enabled(),
+        "throttle-server-enforced": throttle_server_enforced(request),
     }
     return json_response({"params": params})

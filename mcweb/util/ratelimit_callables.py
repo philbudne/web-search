@@ -3,6 +3,9 @@
 from django.conf import settings
 from rest_framework.authentication import SessionAuthentication
 
+def high_rate_limit(user):
+    return user and user.groups.filter(name=settings.GROUPS.HIGH_RATE_LIMIT).exists()
+
 def query_rate(group, request):
     """
     A ratelimit callable which sets a higher ratelimit if the user is staff,
@@ -15,7 +18,8 @@ def query_rate(group, request):
         return None             # no limit
 
     # check staff first to sidestep possible database access!
-    if request.user.is_staff or request.user.groups.filter(name=settings.GROUPS.HIGH_RATE_LIMIT).exists():
+    user = request.user
+    if user.is_staff or high_rate_limit(user):
         return "100/m"
     else:
         return "2/m"
