@@ -2,6 +2,8 @@
 
 Version 0, December 2026, Phil Budne
 
+This is https://github.com/philbudne/web-search/blob/exec-throttle/doc/fair-share.md
+
 ## Problems
 
 1. Users doing quick queries are limited by quota counts AND rates.
@@ -100,7 +102,18 @@ credit.
 At no time may a user hold a balance higher than twice their estimated
 next query.
 
-Before any of the above chicanery, as check is made as to whether:
+The response is sent out with (de-facto) standard "RateLimit headers"
+attached that indicate: How many queries the user could send and have
+accepted (zero, one, or two), and, if the number is zero, how many
+seconds until they can send one.
+
+Both the web client (see
+https://github.com/philbudne/web-search/blob/exec-throttle/mcweb/frontend/src/app/services/rateLimitedBaseQuery.js)
+and api-client (see
+https://github.com/philbudne/api-client/blob/smartratelimit/mediacloud/api.py)
+have been modified to respect the RateLimit information.
+
+Before any of the above chicanery, a check is made as to whether:
 
 1.  A request issued from a web session is one of the operations the
     web client normally makes in parallel, and that there isn't
@@ -114,10 +127,7 @@ If the tests fail, the users is told to wait one estimated query's
 worth of seconds before trying again.
 
 [3] An exponentially decayed average is used to avoid needing to keep
-a history.
-
-A new user gets an arbitrary initial balance, and their estimate is
-set to the same number, so they're allowed to issue a single query.
-
-When the response to that query arrives, it's used to initialize the
-users' smoothed average query times.
+a history. A new user gets an arbitrary initial balance, and their
+estimate is set to the same number, so they're allowed to issue a
+single query.  When the response to that query arrives, it's used to
+initialize the users' smoothed average query times.
