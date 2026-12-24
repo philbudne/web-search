@@ -54,20 +54,23 @@ throttle-server so that it knows how many users are active.
 
 The premise is that we can handle some number (one or more) streams of
 continuous queries.  This number is configurable via the admin
-"constance" section as THROTTLE_SERVER_MULTIPLIER.  Zero disables
-passing any requests to the throttle-server.
+"constance" section as `THROTTLE_SERVER_MULTIPLIER`.  Zero disables
+passing any requests to the throttle-server and everything proceeds as
+before.
 
-The THROTTLE_SERVER_MULTIPLIER is multipled by 1000 (to get
-milliseconds) and then divided by the number of "active" users (to get
-milliseconds per second per user).  This is known internall as "fair
-share milliseconds", the number of milliseconds of query time a user is
-apportioned for each second since their last query was accepted.
+When greater than zero, the `THROTTLE_SERVER_MULTIPLIER` is multipled
+by 1000 (to get milliseconds) and then divided by the number of
+"active" users (to get milliseconds per second per user).  This is
+known internally as "fair share milliseconds", the number of
+milliseconds of query time a user is apportioned for each second since
+their last query was accepted.
 
-The initial THROTTLE_SERVER_MULTIPLIER is 10. If there are ten active
-users (often the case), each user is entitled to run back to back
-queries.  If there are twenty users, each user may only have a query
-running half the time therefore the query rate is determined by the
-run time of their queries.
+The initial guess for `THROTTLE_SERVER_MULTIPLIER` is 10. So if there
+are ten active users (often the case), each user is entitled to run
+back to back queries.  If there are twenty users, each user may only
+have a query running half of the time therefore the query rate is
+determined by the run time of their queries.  If there are only five
+active users, a user can have two queries running at all times.
 
 ## Details
 
@@ -102,16 +105,16 @@ credit.
 At no time may a user hold a balance higher than twice their estimated
 next query.
 
-The response is sent out with (de-facto) standard "RateLimit headers"
+The response is sent out with (de-facto) standard `X-RateLimit` headers
 attached that indicate: How many queries the user could send and have
 accepted (zero, one, or two), and, if the number is zero, how many
-seconds until they can send one.
+seconds to wait before one will be accepted.
 
 Both the web client (see
 https://github.com/philbudne/web-search/blob/exec-throttle/mcweb/frontend/src/app/services/rateLimitedBaseQuery.js)
 and api-client (see
 https://github.com/philbudne/api-client/blob/smartratelimit/mediacloud/api.py)
-have been modified to respect the RateLimit information.
+have been modified to respect the `X-RateLimit` information.
 
 Before any of the above chicanery, a check is made as to whether:
 
