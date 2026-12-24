@@ -134,3 +134,32 @@ a history. A new user gets an arbitrary initial balance, and their
 estimate is set to the same number, so they're allowed to issue a
 single query.  When the response to that query arrives, it's used to
 initialize the users' smoothed average query times.
+
+## Discussion
+
+I started with ideas from "Defecit Round Robin" where what I call
+"balance" is called "defecit".  Introducing weights is, unsurprisingly
+known as "Weighted Deficit Round Robin (DWRR)"
+
+"Dynamic Capacity Scaling" has the concept of continuously
+recalculating the fair-share cap per user based on active demand
+rather than total registered users.
+
+### Other things to look at:
+
+Dual-Tiered Token Bucket has the idea of per-user guranteed rate
+bucket, plus a shared overflow bucket.
+
+Useful search terms to include are "without queue" and "admission"
+
+"Virtual Time Admission Control" is another framework for the problem:
+"Virtual Time" can either be advanced at a fixed rate (ie; wall-clock
+times a rate), which gives users a predictable guaranteed rate, or a
+"work conserving" rate based on the actual work performed, which
+maximizes utilization while protecing latency.  For each user a
+"virtual finish time" is maintained.
+
+More terms: "Queueless Virtual Clock"
+
+"Burst Tolerance", "virtual time credit", and "burst window"
+are terms for the maximum credit a user can hoard.
