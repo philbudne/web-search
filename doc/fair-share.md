@@ -54,9 +54,9 @@ throttle-server so that it knows how many users are active.
 
 The premise is that we can handle some number (one or more) streams of
 continuous queries.  This number is configurable via the admin
-"constance" section as `THROTTLE_SERVER_MULTIPLIER`.  Zero disables
-passing any requests to the throttle-server and everything proceeds as
-before.
+"constance" section as `THROTTLE_SERVER_MULTIPLIER`, so it can be
+adjusted on the fly.  Zero disables passing any requests to the
+throttle-server and everything proceeds as before.
 
 When greater than zero, the `THROTTLE_SERVER_MULTIPLIER` is multipled
 by 1000 (to get milliseconds) and then divided by the number of
